@@ -202,6 +202,7 @@ def build_categorization_batch_prompt(
         "assigned_category deve essere una delle categorie ammesse.\n"
         "cleaned_description deve essere una breve descrizione leggibile, ma il testo originale non verra' sovrascritto nel foglio.\n"
         "Usa il contesto strutturato disponibile: banca, date, importo, segno e, se presenti, esempi storici simili gia' classificati.\n"
+        "Se similar_examples contiene movimenti dello stesso esercente o della stessa causale, privilegia la loro categoria: riflette le scelte manuali della famiglia.\n"
         f"{HOUSEHOLD_SPENDING_CONTEXT}"
         "Categorie ammesse:\n"
         f"{categories}\n\n"

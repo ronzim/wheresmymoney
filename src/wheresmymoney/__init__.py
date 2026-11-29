@@ -1,3 +1,16 @@
+from .auto_import import (
+    AutoImportError,
+    AutoImportReport,
+    FileOutcome,
+    ImportPlan,
+    PlannedFile,
+    PlannedTransaction,
+    apply_import_plan,
+    build_import_plan,
+    load_plan,
+    save_plan,
+    set_categories,
+)
 from .categories import CategoryCatalog, CategoryError, build_category_catalog, load_categories
 from .cli_import import ImportCLIError, ImportRunResult, run_import_pipeline
 from .deterministic_rules import (
@@ -24,6 +37,17 @@ from .sheet_writer import AppendResult, SheetWriterError, append_transactions_to
 from .target_config import TargetSheetConfig, TargetSheetConfigError
 
 __all__ = [
+    "AutoImportError",
+    "AutoImportReport",
+    "FileOutcome",
+    "ImportPlan",
+    "PlannedFile",
+    "PlannedTransaction",
+    "apply_import_plan",
+    "build_import_plan",
+    "load_plan",
+    "save_plan",
+    "set_categories",
     "CategoryCatalog",
     "CategoryError",
     "ImportCLIError",

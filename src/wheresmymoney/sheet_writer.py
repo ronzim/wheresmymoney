@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Protocol
 
 import gspread
 
 from wheresmymoney.models import Transaction
+from wheresmymoney.normalization import (
+    dedupe_signature,
+    parse_sheet_amount,
+    parse_sheet_date,
+    transaction_dedupe_signature,
+)
 from wheresmymoney.runtime_config import RuntimeConfig, RuntimeConfigError
 from wheresmymoney.target_config import TargetSheetConfig
+
+DEDUPE_COLUMNS = ("Data Valuta", "Importo", "Descrizione")
 
 
 class SheetWriterError(ValueError):
@@ -44,7 +53,17 @@ def append_transactions_to_sheet(
     worksheet: WorksheetLike,
     transactions: list[Transaction] | tuple[Transaction, ...],
     target_config: TargetSheetConfig,
+    *,
+    skip_existing: bool = False,
 ) -> AppendResult:
+    """Accoda i movimenti in fondo al blocco dati del tab, ordinati per data.
+
+    Con ``skip_existing=False`` salta solo la coda gia' scritta da un import
+    interrotto (``detect_checkpoint_resume_count``). Con ``skip_existing=True``
+    scarta ogni movimento gia' presente in qualunque punto del tab, confrontando
+    data valuta, importo e descrizione come multiinsieme: due movimenti identici
+    nel file e uno sul foglio producono una sola riga nuova.
+    """
     if not transactions:
         raise SheetWriterError("No transactions to append")
 
@@ -60,14 +79,29 @@ def append_transactions_to_sheet(
         write_mode,
     )
     ordered_transactions = _sort_transactions_for_append(transactions)
-    skipped_existing_count = detect_checkpoint_resume_count(
-        sheet_values,
-        ordered_transactions,
-        target_config,
-        write_mode,
-        next_row,
-    )
-    pending_transactions = ordered_transactions[skipped_existing_count:]
+    if skip_existing:
+        existing_signatures = existing_transaction_signatures(
+            sheet_values,
+            target_config,
+            write_mode,
+            next_row,
+        )
+        pending_transactions = _drop_existing_transactions(
+            ordered_transactions,
+            existing_signatures,
+        )
+        skipped_existing_count = len(ordered_transactions) - len(
+            pending_transactions
+        )
+    else:
+        skipped_existing_count = detect_checkpoint_resume_count(
+            sheet_values,
+            ordered_transactions,
+            target_config,
+            write_mode,
+            next_row,
+        )
+        pending_transactions = ordered_transactions[skipped_existing_count:]
 
     if not pending_transactions:
         return AppendResult(
@@ -113,6 +147,8 @@ def append_transactions_via_gspread(
     target_config: TargetSheetConfig,
     worksheet_title: str,
     transactions: list[Transaction] | tuple[Transaction, ...],
+    *,
+    skip_existing: bool = False,
 ) -> AppendResult:
     if runtime_config.google_service_account_json is None:
         raise RuntimeConfigError(
@@ -125,7 +161,12 @@ def append_transactions_via_gspread(
     worksheet = client.open_by_key(
         target_config.spreadsheet_id
     ).worksheet(worksheet_title)
-    return append_transactions_to_sheet(worksheet, transactions, target_config)
+    return append_transactions_to_sheet(
+        worksheet,
+        transactions,
+        target_config,
+        skip_existing=skip_existing,
+    )
 
 
 def find_next_transaction_row(
@@ -189,7 +230,7 @@ def detect_checkpoint_resume_count(
     if not transactions:
         return 0
 
-    existing_signatures = _existing_transaction_signatures(
+    existing_signatures = _existing_row_signatures(
         sheet_values,
         target_config.transaction_start_row,
         next_row,
@@ -207,6 +248,44 @@ def detect_checkpoint_resume_count(
             return overlap
 
     return 0
+
+
+def existing_transaction_signatures(
+    sheet_values: list[list[str]],
+    target_config: TargetSheetConfig,
+    write_mode: str,
+    next_row: int,
+) -> Counter[tuple[str, str, str]]:
+    """Multiinsieme delle firme di deduplica delle righe dati gia' sul foglio.
+
+    Legge "Data Valuta", "Importo" e "Descrizione" dalle righe
+    ``transaction_start_row .. next_row - 1`` secondo la posizione in
+    ``bank_tab_columns`` (spostata di una colonna se c'e' la colonna "Mese").
+    Le righe vuote nel blocco vengono ignorate.
+    """
+    column_indexes = _dedupe_column_indexes(target_config.bank_tab_columns)
+    offset = 1 if write_mode == "with_month_formula" else 0
+    date_index, amount_index, description_index = (
+        offset + index for index in column_indexes
+    )
+
+    signatures: Counter[tuple[str, str, str]] = Counter()
+    last_row = min(next_row - 1, len(sheet_values))
+    for row_index in range(target_config.transaction_start_row, last_row + 1):
+        row = sheet_values[row_index - 1]
+        raw_date = _cell_text(row, date_index)
+        raw_amount = _cell_text(row, amount_index)
+        description = _cell_text(row, description_index)
+        if not (raw_date or raw_amount or description):
+            continue
+        signatures[
+            dedupe_signature(
+                parse_sheet_date(raw_date),
+                parse_sheet_amount(raw_amount),
+                description,
+            )
+        ] += 1
+    return signatures
 
 
 def _copy_row_format_to_append_range(
@@ -266,7 +345,45 @@ def _sort_transactions_for_append(
     )
 
 
-def _existing_transaction_signatures(
+def _drop_existing_transactions(
+    transactions: list[Transaction],
+    existing_signatures: Counter[tuple[str, str, str]],
+) -> list[Transaction]:
+    remaining = Counter(existing_signatures)
+    pending: list[Transaction] = []
+    for transaction in transactions:
+        signature = transaction_dedupe_signature(transaction)
+        if remaining[signature] > 0:
+            remaining[signature] -= 1
+            continue
+        pending.append(transaction)
+    return pending
+
+
+def _dedupe_column_indexes(
+    configured_columns: tuple[str, ...],
+) -> tuple[int, int, int]:
+    columns = list(configured_columns)
+    missing = [column for column in DEDUPE_COLUMNS if column not in columns]
+    if missing:
+        raise SheetWriterError(
+            "Per saltare i movimenti gia' presenti bank_tab_columns deve "
+            f"includere le colonne {', '.join(DEDUPE_COLUMNS)}; "
+            f"mancano: {', '.join(missing)}"
+        )
+    date_index, amount_index, description_index = (
+        columns.index(column) for column in DEDUPE_COLUMNS
+    )
+    return date_index, amount_index, description_index
+
+
+def _cell_text(row: list[str], index: int) -> str:
+    if index >= len(row) or not isinstance(row[index], str):
+        return ""
+    return row[index].strip()
+
+
+def _existing_row_signatures(
     sheet_values: list[list[str]],
     transaction_start_row: int,
     next_row: int,
@@ -349,3 +466,8 @@ def _sheet_row_signature(
     if len(cells) < column_count:
         cells.extend([""] * (column_count - len(cells)))
     return tuple(cell.strip() if isinstance(cell, str) else "" for cell in cells)
+
+
+# Alias pubblici riusati da storico e import automatico.
+get_header_row = _get_header_row
+resolve_write_mode = _resolve_write_mode

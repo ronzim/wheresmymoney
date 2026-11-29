@@ -75,6 +75,10 @@ def test_build_categorization_prompt_includes_structured_context_and_examples() 
     assert '"original_description": "addebito mutuo dicembre"' in prompt
     assert "Lisa lavora in centro a Bergamo, davanti al PAM" in prompt
     assert "In famiglia c'e' un cane di nome Linus." in prompt
+    assert (
+        "Se similar_examples contiene movimenti dello stesso esercente o della stessa "
+        "causale, privilegia la loro categoria: riflette le scelte manuali della famiglia."
+    ) in prompt
 
 
 def test_categorize_transactions_with_llm_uses_valid_response() -> None:

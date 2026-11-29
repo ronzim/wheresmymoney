@@ -2,6 +2,109 @@
 
 Tool CLI per importare estratti conto bancari, categorizzarli con regole + LLM, farli rivedere manualmente e appenderli in modo append-only su Google Sheets.
 
+## Import automatico da Google Drive (skill)
+
+Il modo piu' semplice di usare il tool: carichi gli export delle banche in una cartella Google Drive e chiedi a Claude Code di importarli. Nessuna domanda e nessuna review da terminale.
+
+### Come funziona
+
+1. carica i file cosi' come scaricati dalla banca (`.xlsx`, `.xls` o anche un Google Sheet) nella cartella Drive di inbox
+2. apri Claude Code nella cartella del progetto e chiedi: **"importa gli estratti conto"**
+3. la skill `importa-estratti-conto` (`.claude/skills/importa-estratti-conto/SKILL.md`) in autonomia:
+   - verifica configurazione e accessi (`check`)
+   - costruisce un piano senza scrivere nulla (`plan`): scarica i file, riconosce il conto di ogni file, scarta i movimenti gia' presenti nel foglio e propone le categorie
+   - rivede le categorie incerte come farebbe il contabile di famiglia, partendo dalle scelte gia' fatte nel foglio (`review` + `set-category`)
+   - appende le righe nuove e sposta i file su Drive (`apply`)
+   - riporta per ogni file righe aggiunte, duplicati saltati, movimenti rimasti `Da Verificare` e regole deterministiche suggerite (che non applica da sola)
+
+### Setup una tantum
+
+1. copia la configurazione di esempio (il file reale e' escluso da git):
+
+   ```bash
+   cp config/auto_import.example.json config/auto_import.json
+   # PowerShell: Copy-Item config/auto_import.example.json config/auto_import.json
+   ```
+
+2. crea su Drive la cartella di inbox e copia il suo ID (la parte finale dell'URL `https://drive.google.com/drive/folders/<ID>`) in `drive_inbox_folder_id`
+3. condividi la cartella come **Editor** con l'e-mail del Service Account, cioe' il campo `client_email` del file JSON indicato da `GOOGLE_SERVICE_ACCOUNT_JSON` (lo stesso account che scrive sul foglio)
+4. abilita la **Google Drive API** nel progetto Google Cloud del Service Account (Console Google Cloud -> API e servizi -> Libreria -> Google Drive API -> Abilita)
+5. in `banks` verifica che ogni `tab` sia presente in `allowed_bank_tabs` della configurazione del foglio e adatta i criteri di riconoscimento (vedi sotto)
+6. controlla che sia tutto a posto:
+
+   ```bash
+   uv run wheresmymoney-auto-import check
+   ```
+
+Opzionale: imposta `AUTO_IMPORT_CONFIG` nel `.env` per usare un altro file di configurazione (default `config/auto_import.json`). `GEMINI_API_KEY` e' facoltativa: senza Gemini le categorie non coperte da regole o storico vengono scelte da Claude durante la skill.
+
+Campi di `config/auto_import.json`:
+
+- `drive_inbox_folder_id`: ID della cartella di inbox
+- `processed_folder_name` / `rejected_folder_name`: sottocartelle di servizio (default `Importati` / `Non_importati`), create automaticamente
+- `banks`: un oggetto per tab bancario con
+  - `tab`: nome del tab di destinazione
+  - `filename_patterns`: regex case-insensitive cercate nel nome del file
+  - `content_markers`: testi cercati nel contenuto del file ignorando maiuscole e spazi, es. le ultime cifre dell'IBAN o l'intestatario
+  - `parsers`: formati ammessi (`structured_xlsx`, `split_amount_xlsx`, `signed_amount_xlsx`, `html_xls`); vuoto = tutti
+- `history`: `max_similar_examples` (esempi storici mostrati a Gemini e alla review), `auto_assign_min_occurrences` e `auto_assign_min_agreement` (quando lo storico basta da solo per assegnare la categoria)
+
+### Riconoscimento del conto
+
+Per ogni file il tab di destinazione viene scelto in modo deterministico, in quest'ordine:
+
+1. **sottocartella**: un file dentro una sottocartella dell'inbox chiamata come un tab (es. `Comune_bpm/`) va sempre in quel tab
+2. restano candidati solo i conti che ammettono il formato del file (`parsers`)
+3. **`content_markers`** trovati nel contenuto del file
+4. **`filename_patterns`** sul nome del file
+5. **sovrapposizione** con i movimenti gia' presenti nel foglio: vince il tab con piu' movimenti in comune
+
+Se il conto resta ambiguo il file finisce in `Non_importati` con il motivo: aggiungi un `content_markers` o un `filename_patterns`, oppure ricarica il file in una sottocartella chiamata come il tab.
+
+### Categorie
+
+1. regole deterministiche (`deterministic_rules_path`)
+2. storico del foglio: se lo stesso esercente compare almeno `auto_assign_min_occurrences` volte con la stessa categoria in almeno `auto_assign_min_agreement` dei casi, la categoria viene assegnata direttamente
+3. Gemini, che riceve anche i movimenti storici piu' simili come esempi
+4. Claude, dentro la skill: rivede i movimenti incerti (fallback, Gemini in disaccordo con lo storico, nessun LLM disponibile) e corregge le proposte sbagliate, scegliendo solo tra le categorie del foglio `Categorie`
+
+### Garanzie
+
+- **nessun duplicato**: ogni movimento viene confrontato con le righe gia' presenti nel tab (data valuta, importo e descrizione originale normalizzata), sia quando si costruisce il piano sia subito prima dell'append. Il confronto conta le occorrenze: con due movimenti identici nel file e uno gia' nel foglio ne viene aggiunto solo uno. Ricaricare lo stesso file o export sovrapposti e' quindi sicuro
+- append-only come l'import interattivo: nessuna riga esistente viene modificata e i tab protetti non vengono mai toccati
+- a import riuscito il file viene spostato in `Importati` (anche se tutti i suoi movimenti erano gia' nel foglio); file illeggibili o di un conto non riconosciuto vanno in `Non_importati`
+- i file con errori temporanei (rete, Google Sheets, Drive) restano nell'inbox e vengono ripresi al giro successivo
+
+### Comandi
+
+```bash
+uv run wheresmymoney-auto-import [--env-file F] [--config F] [--log-level L] <comando> [opzioni]
+```
+
+| Comando | Cosa fa |
+| --- | --- |
+| `check` | verifica `.env`, configurazioni, accesso alla cartella Drive (nome, e-mail del Service Account, file in attesa), categorie e presenza della chiave Gemini |
+| `plan [--out PATH] [--no-llm] [--llm-attempts N] [--json]` | costruisce e salva il piano (default `.wheresmymoney/auto-import-plan.json`) senza scrivere sul foglio; stampa riepilogo e movimenti da rivedere |
+| `review [--plan PATH] [--all]` | stampa i movimenti da rivedere (con `--all` tutti quelli non coperti da regole) |
+| `set-category [--plan PATH] ID=CATEGORIA ...` | cambia categorie nel piano, es. `"1-3=Spesa" "2-5=Linus"` (virgolette se la categoria contiene spazi); se una coppia non e' valida non applica nulla |
+| `apply [--plan PATH] [--dry-run] [--json]` | appende le righe nuove (ricontrollando i duplicati sul foglio) e sposta i file su Drive |
+| `run [--out PATH] [--dry-run] [--no-llm] [--llm-attempts N] [--json]` | `plan` + `apply` in un colpo solo, senza revisione; salva comunque il piano |
+
+`--plan` e `--out` hanno come default `.wheresmymoney/auto-import-plan.json`. Le opzioni globali si possono scrivere anche dopo il comando (es. `plan --env-file .env`); `--log-level` vale `WARNING` di default, perche' l'avanzamento e' gia' stampato in italiano. Con `--json` lo stdout contiene solo JSON e l'avanzamento va su stderr.
+
+Exit code: `0` tutto ok, `1` errore di configurazione o di accesso (messaggio `Import automatico fallito: ...`), `2` alcuni file sono rimasti in errore nell'inbox (`apply` / `run`), `130` interrotto.
+
+Scorciatoie nel `Justfile`: `just auto-check`, `just auto-plan`, `just auto-review`, `just auto-apply`, `just auto-import` (= `run`), `just auto-dry` (= `run --dry-run`).
+
+### Esecuzione pianificata (facoltativa)
+
+Per importare senza aprire Claude Code puoi pianificare `run`; in questo caso nessuno rivede le categorie incerte, che restano come proposte da Gemini o `Da Verificare`:
+
+- Windows, Utilita' di pianificazione: programma `uv`, argomenti `run --directory C:\percorso\wheresmymoney wheresmymoney-auto-import run`
+- Linux/macOS, cron: `0 7 * * * cd /percorso/wheresmymoney && uv run wheresmymoney-auto-import run >> "$HOME/wheresmymoney-auto-import.log" 2>&1`
+
+Prova prima con `run --dry-run` per vedere cosa verrebbe importato.
+
 ## Utilizzo
 
 ### Obiettivo del tool
@@ -136,6 +239,7 @@ TARGET_SHEET_CONFIG=config/target_sheet.example.json
 GEMINI_MODEL=gemini-2.5-flash
 GEMINI_BATCH_SIZE=20
 WHERESMYMONEY_CHECKPOINT_DIR=.wheresmymoney-checkpoints
+# AUTO_IMPORT_CONFIG=config/auto_import.json
 ```
 
 Significato:
@@ -157,6 +261,9 @@ Significato:
 
 6. `WHERESMYMONEY_CHECKPOINT_DIR`
    Directory locale dove il tool salva i checkpoint della review per poter riprendere senza rifare la classificazione. Se non la imposti, il default e' `.wheresmymoney-checkpoints`.
+
+7. `AUTO_IMPORT_CONFIG`
+   Facoltativa. Path della configurazione dell'import automatico da Google Drive. Se non la imposti, il default e' `config/auto_import.json`.
 
 Per impostarle, aggiungi o modifica queste righe nel file `.env`:
 
@@ -374,6 +481,22 @@ Copertura test con integrazione live controllata su Google Sheets.
 File principali:
 
 - `tests/test_google_sheet_integration.py`
+
+### Punto 12
+
+Import automatico non interattivo da una cartella Google Drive, con riconoscimento del conto, deduplica, categorie da regole + storico + Gemini e skill Claude Code per la revisione.
+
+File principali:
+
+- `config/auto_import.example.json`
+- `src/wheresmymoney/auto_import_config.py`
+- `src/wheresmymoney/drive_inbox.py`
+- `src/wheresmymoney/bank_detection.py`
+- `src/wheresmymoney/history.py`
+- `src/wheresmymoney/normalization.py`
+- `src/wheresmymoney/auto_import.py`
+- `src/wheresmymoney/cli_auto_import.py`
+- `.claude/skills/importa-estratti-conto/SKILL.md`
 
 ### Stato attuale
 

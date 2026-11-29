@@ -2,3 +2,8 @@
 __pycache__/
 .pytest_cache/
 .env
+
+# Import automatico da Google Drive
+config/auto_import.json
+.wheresmymoney/
+.wheresmymoney-checkpoints/

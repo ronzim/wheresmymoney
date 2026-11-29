@@ -69,3 +69,33 @@ dry-cai file="real-data/Lista Movimenti_CAI_20260805155317.xlsx":
 # Convenience - conto Comune CAI (scrittura reale)
 cai file="real-data/Lista Movimenti_CAI_20260805155317.xlsx":
     @just --justfile {{justfile()}} import "{{file}}" Comune_ca
+
+# --- Import automatico da Google Drive -------------------------------------
+# Piano salvato da `auto-plan` e usato da `auto-review` / `auto-apply`.
+auto_plan := ".wheresmymoney/auto-import-plan.json"
+
+# Verifica config, accesso alla cartella Drive, categorie e chiave Gemini
+auto-check:
+    uv run wheresmymoney-auto-import check
+
+# Costruisce il piano dai file nella cartella Drive SENZA scrittura
+# Uso: just auto-plan  |  just auto-plan --no-llm
+auto-plan *args:
+    uv run wheresmymoney-auto-import plan --out "{{auto_plan}}" {{args}}
+
+# Mostra i movimenti da rivedere nel piano salvato
+# Uso: just auto-review  |  just auto-review --all
+auto-review *args:
+    uv run wheresmymoney-auto-import review --plan "{{auto_plan}}" {{args}}
+
+# Applica il piano salvato: append su Google Sheets e spostamento dei file su Drive
+auto-apply:
+    uv run wheresmymoney-auto-import apply --plan "{{auto_plan}}"
+
+# Piano + applicazione in un colpo solo, senza review (adatto a uno scheduler)
+auto-import:
+    uv run wheresmymoney-auto-import run
+
+# Come auto-import ma SENZA scrittura e senza spostare file
+auto-dry:
+    uv run wheresmymoney-auto-import run --dry-run

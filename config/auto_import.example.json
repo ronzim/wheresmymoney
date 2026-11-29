@@ -1,0 +1,12 @@
+{
+  "drive_inbox_folder_id": "INSERISCI_ID_CARTELLA_DRIVE",
+  "processed_folder_name": "Importati",
+  "rejected_folder_name": "Non_importati",
+  "banks": [
+    {"tab": "Mattia", "filename_patterns": ["mattia"], "content_markers": [], "parsers": []},
+    {"tab": "Lisa", "filename_patterns": ["lisa"], "content_markers": [], "parsers": []},
+    {"tab": "Comune_bpm", "filename_patterns": ["comune.?bpm"], "content_markers": [], "parsers": []},
+    {"tab": "Comune_ca", "filename_patterns": ["_cai_", "comune.?ca"], "content_markers": [], "parsers": []}
+  ],
+  "history": {"max_similar_examples": 5, "auto_assign_min_occurrences": 3, "auto_assign_min_agreement": 0.8}
+}
