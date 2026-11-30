@@ -21,7 +21,13 @@ from wheresmymoney.cli_auto_import import (
     run_check,
 )
 from wheresmymoney.deterministic_rules import DeterministicRule
-from wheresmymoney.drive_inbox import XLSX_MIME, DriveFile, DriveFolderInfo, DriveInboxError
+from wheresmymoney.drive_inbox import (
+    XLSX_MIME,
+    DriveFile,
+    DriveFileState,
+    DriveFolderInfo,
+    DriveInboxError,
+)
 from wheresmymoney.history import parse_history_rows
 from wheresmymoney.llm_categorizer import LLMCategorization, LLMCategorizationBatch
 from wheresmymoney.parsers import STRUCTURED_XLSX_HEADERS
@@ -88,6 +94,14 @@ class FakeDrive:
         target.write_bytes(source.read_bytes())
         return target
 
+    def get_file_state(self, file: DriveFile) -> DriveFileState:
+        return DriveFileState(
+            parents=(file.parent_id,),
+            modified_time=file.modified_time,
+            md5_checksum=file.md5_checksum,
+            trashed=False,
+        )
+
     def move_to_processed(self, file: DriveFile) -> None:
         self.processed.append(file.id)
 
@@ -132,7 +146,14 @@ class FakeSheet:
         }
 
     def append(
-        self, runtime_config, target_config, worksheet_title, transactions, *, skip_existing=False
+        self,
+        runtime_config,
+        target_config,
+        worksheet_title,
+        transactions,
+        *,
+        skip_existing=False,
+        expected_existing=None,
     ):
         if worksheet_title in self.fail_tabs:
             raise SheetWriterError("Unexpected worksheet header for writer mapping")
@@ -141,6 +162,7 @@ class FakeSheet:
             transactions,
             target_config,
             skip_existing=skip_existing,
+            expected_existing=expected_existing,
         )
 
     def data_rows(self, tab: str) -> list[list[str]]:
@@ -806,3 +828,30 @@ def test_saved_plan_from_another_spreadsheet_is_refused_by_apply(
 
     assert main(["apply", "--plan", str(plan_path)]) == 1
     assert "creato per il foglio altro" in capsys.readouterr().err
+
+
+# --- regressioni dalla review ------------------------------------------------------
+
+
+def test_lock_blocks_a_second_import_while_the_first_is_running(tmp_path: Path) -> None:
+    # C3: un import pianificato e la skill non possono scrivere insieme.
+    lock_path = tmp_path / "auto-import.lock"
+    with cli_auto_import.auto_import_lock("apply", lock_path):
+        with pytest.raises(cli_auto_import.AutoImportLockedError, match="in corso"):
+            with cli_auto_import.auto_import_lock("run", lock_path):
+                pass
+    assert not lock_path.exists()
+    with cli_auto_import.auto_import_lock("run", lock_path):
+        assert lock_path.exists()
+
+
+def test_run_uses_its_own_plan_path() -> None:
+    # C3: 'run' non sovrascrive il piano preparato dalla skill.
+    assert auto_import.DEFAULT_RUN_PLAN_PATH != auto_import.DEFAULT_PLAN_PATH
+
+
+def test_bare_sheet_permission_error_gets_a_sharing_hint() -> None:
+    # C18: gspread solleva PermissionError() senza messaggio su HTTP 403.
+    message = cli_auto_import.describe_error(PermissionError())
+    assert "condividi il foglio" in message
+    assert "client_email" in message

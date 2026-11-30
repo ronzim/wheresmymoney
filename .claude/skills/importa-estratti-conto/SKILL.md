@@ -23,6 +23,11 @@ uv run wheresmymoney-auto-import check
     (stampata dal check, campo `client_email` del JSON) e abilitare la Google Drive API nel progetto Google Cloud del service account.
   - `.env`, `GOOGLE_SERVICE_ACCOUNT_JSON` o `TARGET_SHEET_CONFIG` mancanti: rimanda al README, sezione "Variabili ambiente".
   - tab di `config/auto_import.json` assenti da `allowed_bank_tabs`: allineare i nomi dei tab nelle due configurazioni.
+  - cartelle di servizio non creabili: creare a mano `Importati` e `Non_importati` dentro la cartella di inbox.
+  - Drive condiviso / spostamento non permesso: dare al service account il ruolo "Gestore contenuti" (Content manager).
+  - Google Sheet 403: condividere il foglio come Editor con l'e-mail del service account.
+  - `un altro import automatico e' in corso`: un altro import sta girando; riprova piu' tardi, non cancellare il lock.
+- Righe `ATTENZIONE ... ignorato` (check) o `Ignorato su Drive` (plan): scorciatoie o cartelle di secondo livello: non bloccano, ma riportale all'utente nel report finale.
 - Se il check indica 0 file in attesa: rispondi "Nessun estratto conto da importare nella cartella Drive" e fermati.
 - Annota se la chiave Gemini risulta presente.
 
@@ -77,7 +82,8 @@ uv run wheresmymoney-auto-import apply --plan .wheresmymoney/auto-import-plan.js
 ```
 
 Appende solo righe nuove (i duplicati vengono ricontrollati sul foglio) e sposta i file in `Importati` o `Non_importati`.
-- Exit 2: alcuni file sono in errore e restano nella cartella di inbox. Se l'errore e' temporaneo (rete, HTTP 5xx, quota) rifai una
+- Exit 2: alcuni file sono in errore o non spostati e restano nella cartella di inbox. Se l'errore e' temporaneo (rete, HTTP 5xx,
+  quota) oppure il messaggio chiede di rifare `plan` (file cambiato su Drive dopo il piano, file precedente non scritto), rifai una
   sola volta i passi 2-4 (il nuovo piano contiene solo i file rimasti; i duplicati vengono comunque saltati), poi riporta.
 - Exit 1: fermati e riporta il messaggio.
 - Non rieseguire `apply` su un piano gia' applicato con successo.
@@ -86,6 +92,7 @@ Appende solo righe nuove (i duplicati vengono ricontrollati sul foglio) e sposta
 
 - Per ogni file: tab, righe aggiunte, duplicati saltati, cartella di destinazione (`Importati` / `Non_importati` con il motivo)
   oppure perche' e' rimasto nella cartella di inbox.
+- Voci `Ignorato su Drive`: cosa sistemare (caricare il file vero al posto della scorciatoia, spostare i file fuori dalle sottocartelle annidate).
 - File in `Non_importati` per conto non riconosciuto: suggerisci di aggiungere `content_markers` (es. ultime cifre dell'IBAN) o
   `filename_patterns` in `config/auto_import.json`, oppure di ricaricarlo in una sottocartella dell'inbox chiamata come il tab.
 - Movimenti rimasti `Da Verificare`: tab, data, importo, descrizione.

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import Counter
+
 import json
 import zipfile
 from dataclasses import dataclass, field, replace
@@ -36,8 +38,8 @@ from wheresmymoney.auto_import import (
 from wheresmymoney.auto_import_config import AutoImportConfig
 from wheresmymoney.categories import CategoryCatalog
 from wheresmymoney.deterministic_rules import DeterministicRule
-from wheresmymoney.drive_inbox import XLSX_MIME, DriveFile, DriveInboxError
-from wheresmymoney.history import HistoricalTransaction
+from wheresmymoney.drive_inbox import XLSX_MIME, DriveFile, DriveFileState, DriveInboxError
+from wheresmymoney.history import HistoricalTransaction, parse_history_rows
 from wheresmymoney.llm_categorizer import (
     LLMCategorization,
     LLMCategorizationBatch,
@@ -47,7 +49,7 @@ from wheresmymoney.models import Transaction
 from wheresmymoney.normalization import parse_sheet_amount
 from wheresmymoney.parsers import ParsedStatement, ParserError
 from wheresmymoney.runtime_config import RuntimeConfig
-from wheresmymoney.sheet_writer import AppendResult, SheetWriterError
+from wheresmymoney.sheet_writer import AppendResult, SheetWriterError, append_transactions_to_sheet
 from wheresmymoney.target_config import TargetSheetConfig
 
 TABS = ["Mattia", "Lisa", "Comune_bpm"]
@@ -165,9 +167,25 @@ class FakeDrive:
         self.downloaded: list[str] = []
         self.processed: list[str] = []
         self.rejected: list[str] = []
+        # Stato attuale su Drive per id; di default quello visto al momento del piano.
+        self.states: dict[str, DriveFileState] = {}
+        self.state_errors: dict[str, Exception] = {}
 
     def list_statement_files(self) -> list[DriveFile]:
         return list(self.files)
+
+    def get_file_state(self, file: DriveFile) -> DriveFileState:
+        if file.id in self.state_errors:
+            raise self.state_errors[file.id]
+        return self.states.get(
+            file.id,
+            DriveFileState(
+                parents=(file.parent_id,),
+                modified_time=file.modified_time,
+                md5_checksum=file.md5_checksum,
+                trashed=False,
+            ),
+        )
 
     def download(self, file: DriveFile, destination_dir: Path) -> Path:
         if file.id in self.download_errors:
@@ -213,8 +231,9 @@ class FakeStatements:
             parser_name=parser_name,
         )
 
-    def extract(self, path: Path) -> str:
-        return self.texts.get(Path(path).parent.name, "")
+    def extract(self, path: Path) -> list[str]:
+        text = self.texts.get(Path(path).parent.name, "")
+        return [text] if text else []
 
 
 class FakeCategorizer:
@@ -293,7 +312,7 @@ def _build(
         categorize_func=categorizer or FakeCategorizer(),
         parse_statement_func=statements.parse,
         detect_parser_func=statements.detect,
-        extract_text_func=statements.extract,
+        extract_cells_func=statements.extract,
         now=datetime(2026, 11, 29, 18, 0, 0),
         output_func=outputs.append if outputs is not None else (lambda _message: None),
     )
@@ -331,7 +350,7 @@ def test_build_plan_multi_file_happy_path(tmp_path: Path) -> None:
     history["Mattia"] = [
         _history("Mattia", "PAGAMENTO POS ESSELUNGA BERGAMO CARTA 9999", "-30,00", "Spesa"),
         _history("Mattia", "PAGAMENTO POS ESSELUNGA BERGAMO CARTA 1111", "-12,00", "Spesa"),
-        _history("Mattia", "ESSELUNGA BERGAMO", "-80,00", "Spesa"),
+        _history("Mattia", "PAGAMENTO POS ESSELUNGA BERGAMO CARTA 2222", "-80,00", "Spesa"),
         _present("Mattia", old_transfer, category="Casa"),
     ]
     categorizer = FakeCategorizer(
@@ -536,8 +555,9 @@ def test_build_plan_dedupes_against_history_and_across_files_of_the_same_run(
             "f-oct": ("structured_xlsx", (coffee, coffee, october, shared)),
             # Export sovrapposto al precedente: "shared" e' gia' pianificato.
             "f-nov": ("structured_xlsx", (shared, november)),
-            # Nessun indizio dal nome: riconosciuto dalla sovrapposizione con i file precedenti.
-            "f-anon": ("structured_xlsx", (november, unknown_bank_extra)),
+            # Nessun indizio dal nome: riconosciuto dalla sovrapposizione forte (2 su 3)
+            # con i movimenti dei file precedenti.
+            "f-anon": ("structured_xlsx", (shared, november, unknown_bank_extra)),
         }
     )
 
@@ -557,7 +577,7 @@ def test_build_plan_dedupes_against_history_and_across_files_of_the_same_run(
     assert anon_file.tab == "Lisa"
     assert "gia' presenti nel tab 'Lisa'" in anon_file.detection_reason
     assert [p.transaction.original_description for p in anon_file.transactions] == ["FARMACIA"]
-    assert anon_file.already_present_count == 1
+    assert anon_file.already_present_count == 2
 
 
 def test_categorization_precedence_rule_then_history_then_llm(tmp_path: Path) -> None:
@@ -800,6 +820,7 @@ def test_plan_json_round_trip_keeps_duplicates_and_similar_examples(tmp_path: Pa
         "llm_used",
         "categories",
         "files",
+        "ignored_items",
     }
     file_payload = raw["files"][0]
     assert set(file_payload["file"]) == {
@@ -809,6 +830,7 @@ def test_plan_json_round_trip_keeps_duplicates_and_similar_examples(tmp_path: Pa
         "parent_id",
         "folder_hint",
         "modified_time",
+        "md5_checksum",
     }
     assert {
         "status",
@@ -817,6 +839,7 @@ def test_plan_json_round_trip_keeps_duplicates_and_similar_examples(tmp_path: Pa
         "detection_reason",
         "parsed_count",
         "already_present_count",
+        "already_present_signatures",
         "error",
         "transactions",
     } <= set(file_payload)
@@ -980,7 +1003,7 @@ def test_review_items_and_table(tmp_path: Path) -> None:
     long_description = "PAGAMENTO POS " + "NEGOZIO MOLTO LUNGO " * 8
     history = _empty_history()
     history["Mattia"] = [
-        _history("Mattia", "PAGAMENTO POS CONAD CURNO 1234", "-10,00", "Spesa"),
+        _history("Mattia", "CONAD CURNO 1234", "-10,00", "Spesa"),
         _history("Mattia", "CONAD CURNO", "-11,00", "Spesa"),
         _history("Mattia", "CONAD CURNO CARTA 99", "-12,00", "Casa"),
     ]
@@ -1171,7 +1194,7 @@ def test_apply_plan_appends_moves_files_and_reports() -> None:
 
     assert [call[0] for call in append.calls] == ["Mattia", "Lisa"]
     tab, transactions, kwargs = append.calls[0]
-    assert kwargs == {"skip_existing": True}
+    assert kwargs == {"skip_existing": True, "expected_existing": Counter()}
     assert [tx.assigned_category for tx in transactions] == [
         "Spesa",
         FALLBACK_CATEGORY,
@@ -1313,3 +1336,181 @@ def test_report_without_errors() -> None:
 
     assert report.has_errors is False
     assert report.to_dict()["totals"]["appended_rows"] == 3
+
+
+# --- regressioni dalla review: piano -> apply su un foglio che conserva le righe --------
+
+
+class PersistingWorksheet:
+    """Worksheet finto per il writer reale: ``update`` scrive davvero le righe."""
+
+    def __init__(self, title: str, rows: list[list[str]] | None = None) -> None:
+        self.title = title
+        self.id = 1
+        self.spreadsheet = None
+        self.values = [
+            ["Riepilogo"],
+            ["Data Valuta", "Importo", "Divisa", "Cat", "Descrizione"],
+            *(rows or []),
+        ]
+
+    def get_all_values(self) -> list[list[str]]:
+        return [list(row) for row in self.values]
+
+    def update(self, range_name: str, values: list[list[str]], **kwargs: object) -> object:
+        start_row = int(range_name[1:].split(":")[0])
+        while len(self.values) < start_row - 1 + len(values):
+            self.values.append([])
+        for offset, row in enumerate(values):
+            self.values[start_row - 1 + offset] = list(row)
+        return {"updatedRange": range_name}
+
+    def descriptions(self) -> list[str]:
+        return [row[4] for row in self.values[2:] if len(row) > 4 and row[4]]
+
+
+class RealAppend:
+    """``append_func`` che usa il writer vero su ``PersistingWorksheet``."""
+
+    def __init__(self, worksheets: dict[str, PersistingWorksheet]) -> None:
+        self.worksheets = worksheets
+        self.fail_tabs: set[str] = set()
+
+    def __call__(self, runtime_config, target_config, tab, transactions, **kwargs):
+        if tab in self.fail_tabs:
+            raise SheetWriterError("errore di scrittura simulato")
+        return append_transactions_to_sheet(
+            self.worksheets[tab], transactions, target_config, **kwargs
+        )
+
+
+def _sheet_history(worksheets: dict[str, PersistingWorksheet]) -> dict:
+    history = _empty_history()
+    for tab, worksheet in worksheets.items():
+        history[tab] = parse_history_rows(tab, worksheet.get_all_values(), _target())
+    return history
+
+
+def test_repeated_movement_with_one_copy_on_sheet_is_written_once_more(tmp_path: Path) -> None:
+    # C0/C15: due commissioni identiche nel file, una gia' sul foglio -> se ne aggiunge una.
+    fee = _tx("COMMISSIONI BONIFICO", "-1,00", day="31/10/2026")
+    sheet = {"Mattia": PersistingWorksheet("Mattia", [["31/10/2026", "-1,00", "EUR", "Casa", "COMMISSIONI BONIFICO"]])}
+    drive = FakeDrive([_file("f1", "mattia.xlsx")])
+    plan = _build(
+        tmp_path,
+        drive,
+        FakeStatements({"f1": ("structured_xlsx", (fee, fee))}),
+        history=_sheet_history(sheet),
+        use_llm=False,
+    )
+    assert plan.files[0].already_present_count == 1
+
+    report = _apply(plan, drive, RealAppend(sheet))
+
+    assert sheet["Mattia"].descriptions() == ["COMMISSIONI BONIFICO", "COMMISSIONI BONIFICO"]
+    assert report.outcomes[0].appended_count == 1
+    assert report.outcomes[0].status == "imported"
+    assert not report.has_errors
+
+    # Riapplicare lo stesso piano non aggiunge nulla.
+    _apply(plan, FakeDrive([_file("f1", "mattia.xlsx")]), RealAppend(sheet))
+    assert len(sheet["Mattia"].descriptions()) == 2
+
+
+def test_two_overlapping_files_in_one_run_keep_every_repeated_movement(tmp_path: Path) -> None:
+    # C0/C15, variante tra file: f1=[x], f2=[x, x, y] con foglio vuoto -> x, x, y.
+    x = _tx("BAR CENTRALE DALMINE", "-1,20", day="03/11/2026")
+    y = _tx("KEBAB DALMINE", "-8,50", day="04/11/2026")
+    sheet = {"Mattia": PersistingWorksheet("Mattia")}
+    drive = FakeDrive([_file("f1", "mattia_1.xlsx"), _file("f2", "mattia_2.xlsx")])
+    plan = _build(
+        tmp_path,
+        drive,
+        FakeStatements({"f1": ("structured_xlsx", (x,)), "f2": ("structured_xlsx", (x, x, y))}),
+        history=_sheet_history(sheet),
+        use_llm=False,
+    )
+
+    report = _apply(plan, drive, RealAppend(sheet))
+
+    assert sorted(sheet["Mattia"].descriptions()) == [
+        "BAR CENTRALE DALMINE",
+        "BAR CENTRALE DALMINE",
+        "KEBAB DALMINE",
+    ]
+    assert not report.has_errors
+    assert drive.processed == ["f1", "f2"]
+
+
+def test_later_file_relying_on_a_failed_file_is_not_moved(tmp_path: Path) -> None:
+    # C2: f1 e f2 contengono gli stessi movimenti; f1 non viene scritto -> f2 non va archiviato.
+    a = _tx("AFFITTO NOVEMBRE", "-700,00", day="01/11/2026")
+    b = _tx("CONAD CURNO", "-55,00", day="02/11/2026")
+    sheet = {"Mattia": PersistingWorksheet("Mattia")}
+    drive = FakeDrive([_file("f1", "mattia_ott_nov.xlsx"), _file("f2", "mattia_nov.xlsx")])
+    plan = _build(
+        tmp_path,
+        drive,
+        FakeStatements({"f1": ("structured_xlsx", (a, b)), "f2": ("structured_xlsx", (a, b))}),
+        history=_sheet_history(sheet),
+        use_llm=False,
+    )
+    assert [f.status for f in plan.files] == ["ready", "nothing_new"]
+    append = RealAppend(sheet)
+    append.fail_tabs.add("Mattia")
+
+    report = _apply(plan, drive, append)
+
+    assert [o.status for o in report.outcomes] == ["error", "error"]
+    assert drive.processed == []
+    assert report.has_errors
+
+
+def test_file_changed_on_drive_after_plan_is_left_untouched(tmp_path: Path) -> None:
+    # C7/C16: file modificato (o spostato) dopo il piano -> nessuna scrittura, nessuno spostamento.
+    sheet = {"Mattia": PersistingWorksheet("Mattia")}
+    drive = FakeDrive([_file("f1", "mattia.xlsx")])
+    plan = _build(
+        tmp_path,
+        drive,
+        FakeStatements({"f1": ("structured_xlsx", (_tx("KEBAB DALMINE", "-8,50"),))}),
+        history=_sheet_history(sheet),
+        use_llm=False,
+    )
+    drive.states["f1"] = DriveFileState(
+        parents=("inbox-id",),
+        modified_time="2026-11-29T08:00:00.000Z",
+        md5_checksum=None,
+        trashed=False,
+    )
+
+    report = _apply(plan, drive, RealAppend(sheet))
+
+    assert sheet["Mattia"].descriptions() == []
+    assert drive.processed == []
+    assert report.outcomes[0].status == "error"
+    assert "rifai 'plan'" in report.outcomes[0].message
+
+
+def test_single_coincidental_overlap_does_not_choose_the_tab(tmp_path: Path) -> None:
+    # C1/C12/C14: una sola riga uguale (es. imposta di bollo) non basta a scegliere il conto.
+    bollo = _tx("IMPOSTA DI BOLLO E/C", "-8,55", day="31/12/2026")
+    drive = FakeDrive([_file("f1", "mattia.xlsx"), _file("f2", "movimenti.xlsx")])
+    plan = _build(
+        tmp_path,
+        drive,
+        FakeStatements(
+            {
+                "f1": ("structured_xlsx", (bollo, _tx("KEBAB DALMINE", "-8,50"))),
+                "f2": (
+                    "structured_xlsx",
+                    (bollo, _tx("PAM CENTRO BERGAMO", "-7,20"), _tx("FARMACIA", "-9,90")),
+                ),
+            }
+        ),
+        history=_empty_history(),
+        use_llm=False,
+    )
+
+    assert plan.files[0].tab == "Mattia"
+    assert (plan.files[1].status, plan.files[1].tab) == ("rejected", None)

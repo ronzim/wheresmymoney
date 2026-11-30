@@ -27,7 +27,8 @@ Il modo piu' semplice di usare il tool: carichi gli export delle banche in una c
    ```
 
 2. crea su Drive la cartella di inbox e copia il suo ID (la parte finale dell'URL `https://drive.google.com/drive/folders/<ID>`) in `drive_inbox_folder_id`
-3. condividi la cartella come **Editor** con l'e-mail del Service Account, cioe' il campo `client_email` del file JSON indicato da `GOOGLE_SERVICE_ACCOUNT_JSON` (lo stesso account che scrive sul foglio)
+3. condividi la cartella come **Editor** con l'e-mail del Service Account, cioe' il campo `client_email` del file JSON indicato da `GOOGLE_SERVICE_ACCOUNT_JSON` (lo stesso account che scrive sul foglio). Se la cartella e' in un **Drive condiviso** serve il ruolo **Gestore contenuti** (Content manager): con Collaboratore il Service Account non puo' spostare i file
+   - crea a mano dentro l'inbox le sottocartelle `Importati` e `Non_importati`: i Service Account recenti non possono possedere file su Drive e quindi potrebbero non riuscire a crearle da soli (`check` prova a crearle e, se non ci riesce, te lo dice)
 4. abilita la **Google Drive API** nel progetto Google Cloud del Service Account (Console Google Cloud -> API e servizi -> Libreria -> Google Drive API -> Abilita)
 5. in `banks` verifica che ogni `tab` sia presente in `allowed_bank_tabs` della configurazione del foglio e adatta i criteri di riconoscimento (vedi sotto)
 6. controlla che sia tutto a posto:
@@ -41,11 +42,11 @@ Opzionale: imposta `AUTO_IMPORT_CONFIG` nel `.env` per usare un altro file di co
 Campi di `config/auto_import.json`:
 
 - `drive_inbox_folder_id`: ID della cartella di inbox
-- `processed_folder_name` / `rejected_folder_name`: sottocartelle di servizio (default `Importati` / `Non_importati`), create automaticamente
+- `processed_folder_name` / `rejected_folder_name`: sottocartelle di servizio (default `Importati` / `Non_importati`); meglio crearle a mano, altrimenti `check` prova a crearle
 - `banks`: un oggetto per tab bancario con
   - `tab`: nome del tab di destinazione
   - `filename_patterns`: regex case-insensitive cercate nel nome del file
-  - `content_markers`: testi cercati nel contenuto del file ignorando maiuscole e spazi, es. le ultime cifre dell'IBAN o l'intestatario
+  - `content_markers`: testi cercati nelle celle del file ignorando maiuscole e spazi, es. le ultime cifre dell'IBAN o l'intestatario. Le descrizioni dei movimenti sono escluse, cosi' un bonifico "A FAVORE DI <intestatario di un altro conto>" non sposta il file nel tab sbagliato
   - `parsers`: formati ammessi (`structured_xlsx`, `split_amount_xlsx`, `signed_amount_xlsx`, `html_xls`); vuoto = tutti
 - `history`: `max_similar_examples` (esempi storici mostrati a Gemini e alla review), `auto_assign_min_occurrences` e `auto_assign_min_agreement` (quando lo storico basta da solo per assegnare la categoria)
 
@@ -57,9 +58,9 @@ Per ogni file il tab di destinazione viene scelto in modo deterministico, in que
 2. restano candidati solo i conti che ammettono il formato del file (`parsers`)
 3. **`content_markers`** trovati nel contenuto del file
 4. **`filename_patterns`** sul nome del file
-5. **sovrapposizione** con i movimenti gia' presenti nel foglio: vince il tab con piu' movimenti in comune
+5. **sovrapposizione** con i movimenti gia' presenti nel foglio: conta solo se e' forte (almeno 2 movimenti e almeno meta' del file in comune con un tab, e almeno il doppio del secondo tab). Una riga coincidente per caso (es. l'imposta di bollo) non basta
 
-Se il conto resta ambiguo il file finisce in `Non_importati` con il motivo: aggiungi un `content_markers` o un `filename_patterns`, oppure ricarica il file in una sottocartella chiamata come il tab.
+Se la scelta fatta ai punti 3-4 e' contraddetta da una sovrapposizione forte con un altro tab, il file non viene importato. Se il conto resta ambiguo il file finisce in `Non_importati` con il motivo: aggiungi un `content_markers` o un `filename_patterns`, oppure ricarica il file in una sottocartella chiamata come il tab.
 
 ### Categorie
 
@@ -74,6 +75,9 @@ Se il conto resta ambiguo il file finisce in `Non_importati` con il motivo: aggi
 - append-only come l'import interattivo: nessuna riga esistente viene modificata e i tab protetti non vengono mai toccati
 - a import riuscito il file viene spostato in `Importati` (anche se tutti i suoi movimenti erano gia' nel foglio); file illeggibili o di un conto non riconosciuto vanno in `Non_importati`
 - i file con errori temporanei (rete, Google Sheets, Drive) restano nell'inbox e vengono ripresi al giro successivo
+- prima di toccare un file `apply` ricontrolla che su Drive sia ancora quello del piano: se nel frattempo e' stato modificato, spostato o cestinato non fa nulla e chiede di rifare `plan`
+- un solo import automatico alla volta: `plan`, `set-category`, `apply` e `run` usano il lock `.wheresmymoney/auto-import.lock` (un lock piu' vecchio di 2 ore viene ignorato)
+- scorciatoie Drive e cartelle di secondo livello nell'inbox non vengono lette: `check` e `plan` le elencano come "Ignorato su Drive" 
 
 ### Comandi
 
@@ -88,9 +92,9 @@ uv run wheresmymoney-auto-import [--env-file F] [--config F] [--log-level L] <co
 | `review [--plan PATH] [--all]` | stampa i movimenti da rivedere (con `--all` tutti quelli non coperti da regole) |
 | `set-category [--plan PATH] ID=CATEGORIA ...` | cambia categorie nel piano, es. `"1-3=Spesa" "2-5=Linus"` (virgolette se la categoria contiene spazi); se una coppia non e' valida non applica nulla |
 | `apply [--plan PATH] [--dry-run] [--json]` | appende le righe nuove (ricontrollando i duplicati sul foglio) e sposta i file su Drive |
-| `run [--out PATH] [--dry-run] [--no-llm] [--llm-attempts N] [--json]` | `plan` + `apply` in un colpo solo, senza revisione; salva comunque il piano |
+| `run [--out PATH] [--dry-run] [--no-llm] [--llm-attempts N] [--json]` | `plan` + `apply` in un colpo solo, senza revisione; salva il piano in `.wheresmymoney/auto-import-run-plan.json` (separato da quello della skill) |
 
-`--plan` e `--out` hanno come default `.wheresmymoney/auto-import-plan.json`. Le opzioni globali si possono scrivere anche dopo il comando (es. `plan --env-file .env`); `--log-level` vale `WARNING` di default, perche' l'avanzamento e' gia' stampato in italiano. Con `--json` lo stdout contiene solo JSON e l'avanzamento va su stderr.
+`--plan` e `--out` hanno come default `.wheresmymoney/auto-import-plan.json` (per `run`: `.wheresmymoney/auto-import-run-plan.json`). Le opzioni globali si possono scrivere anche dopo il comando (es. `plan --env-file .env`); `--log-level` vale `WARNING` di default, perche' l'avanzamento e' gia' stampato in italiano. Con `--json` lo stdout contiene solo JSON e l'avanzamento va su stderr.
 
 Exit code: `0` tutto ok, `1` errore di configurazione o di accesso (messaggio `Import automatico fallito: ...`), `2` alcuni file sono rimasti in errore nell'inbox (`apply` / `run`), `130` interrotto.
 
@@ -101,7 +105,7 @@ Scorciatoie nel `Justfile`: `just auto-check`, `just auto-plan`, `just auto-revi
 Per importare senza aprire Claude Code puoi pianificare `run`; in questo caso nessuno rivede le categorie incerte, che restano come proposte da Gemini o `Da Verificare`:
 
 - Windows, Utilita' di pianificazione: programma `uv`, argomenti `run --directory C:\percorso\wheresmymoney wheresmymoney-auto-import run`
-- Linux/macOS, cron: `0 7 * * * cd /percorso/wheresmymoney && uv run wheresmymoney-auto-import run >> "$HOME/wheresmymoney-auto-import.log" 2>&1`
+- Linux/macOS, cron: `0 7 * * * cd /percorso/wheresmymoney && /home/<utente>/.local/bin/uv run wheresmymoney-auto-import run >> /home/<utente>/wheresmymoney-auto-import.log 2>&1`. Cron usa un `PATH` minimo: scrivi il percorso assoluto di `uv` (lo trovi con `command -v uv`) e controlla il log dopo la prima esecuzione
 
 Prova prima con `run --dry-run` per vedere cosa verrebbe importato.
 
