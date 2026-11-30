@@ -7,7 +7,12 @@ condivisa con il service account come Editor. Questo modulo:
   sottocartelle il cui nome viene usato come suggerimento del conto),
 - li scarica in locale (i Google Sheet vengono esportati in .xlsx),
 - a import concluso li sposta nelle sottocartelle di servizio ``Importati`` /
-  ``Non_importati`` (create al primo utilizzo direttamente sotto la cartella inbox).
+  ``Non_importati`` direttamente sotto la cartella inbox. Se mancano il client prova a
+  crearle, ma i service account recenti non possono possedere file su Drive: in quel caso
+  vanno create a mano dall'utente (:meth:`GoogleDriveInbox.ensure_service_folders` lo verifica).
+
+Scorciatoie e cartelle annidate oltre il primo livello non vengono lette, ma finiscono in
+``GoogleDriveInbox.ignored_items`` con il motivo, cosi' chi chiama puo' segnalarle.
 
 Nessuna dipendenza oltre a google-auth + requests: la sessione e' una
 ``google.auth.transport.requests.AuthorizedSession`` (cioe' una ``requests.Session``),
@@ -36,11 +41,24 @@ FOLDER_MIME = "application/vnd.google-apps.folder"
 GOOGLE_SHEET_MIME = "application/vnd.google-apps.spreadsheet"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+XLS_MIME = "application/vnd.ms-excel"
 
 GOOGLE_APPS_MIME_PREFIX = "application/vnd.google-apps."
-LIST_FIELDS = "nextPageToken,files(id,name,mimeType,modifiedTime,parents)"
+LIST_FIELDS = "nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum,parents)"
+FOLDER_INFO_FIELDS = (
+    "id,name,mimeType,driveId,capabilities(canAddChildren,canMoveChildrenWithinDrive)"
+)
+FILE_STATE_FIELDS = "id,parents,modifiedTime,md5Checksum,trashed"
 LIST_PAGE_SIZE = 1000
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+# Drive v3 segnala il throttling anche come HTTP 403 con questi ``reason`` (confronto
+# senza underscore e senza maiuscole, per coprire anche ``RATE_LIMIT_EXCEEDED``).
+_RATE_LIMIT_REASONS = frozenset({"ratelimitexceeded", "userratelimitexceeded"})
+_EXCEL_SUFFIXES = (".xlsx", ".xls")
+_EXTENSION_BY_MIME = {XLSX_MIME: ".xlsx", XLS_MIME: ".xls"}
+SHORTCUT_IGNORED_REASON = (
+    "scorciatoia Drive: carica nella cartella il file vero, non un collegamento"
+)
 _MAX_ERROR_BODY_CHARS = 300
 _MAX_FILE_NAME_CHARS = 150
 _FORBIDDEN_FILE_NAME_CHARS = re.compile(r'[<>:"|?*\x00-\x1f\x7f]')
@@ -58,10 +76,22 @@ class DriveFile:
     parent_id: str
     folder_hint: str | None = None
     modified_time: str | None = None
+    # Presente solo per i file binari caricati (non per i Google Sheet).
+    md5_checksum: str | None = None
 
     @property
     def is_google_sheet(self) -> bool:
         return self.mime_type == GOOGLE_SHEET_MIME
+
+
+@dataclass(frozen=True)
+class DriveFileState:
+    """Stato attuale di un file su Drive, per verificare che non sia cambiato dopo il piano."""
+
+    parents: tuple[str, ...]
+    modified_time: str | None
+    md5_checksum: str | None
+    trashed: bool
 
 
 @dataclass(frozen=True)
@@ -70,6 +100,10 @@ class DriveFolderInfo:
     name: str
     can_add_children: bool
     service_account_email: str | None
+    # False ad esempio per un "Collaboratore" (Contributor) di un Drive condiviso: puo'
+    # aggiungere file ma non spostarli. True se Drive non riporta la capability.
+    can_move_children: bool = True
+    in_shared_drive: bool = False
 
 
 class DriveInbox(Protocol):
@@ -77,6 +111,9 @@ class DriveInbox(Protocol):
         ...
 
     def download(self, file: DriveFile, destination_dir: Path) -> Path:
+        ...
+
+    def get_file_state(self, file: DriveFile) -> DriveFileState:
         ...
 
     def move_to_processed(self, file: DriveFile) -> None:
@@ -105,9 +142,12 @@ class GoogleDriveInbox:
 
     Tutte le chiamate usano ``supportsAllDrives`` dove previsto, quindi la cartella
     puo' stare sia in "Il mio Drive" sia in un Drive condiviso. Le GET fallite per
-    errori transitori (429/5xx o rete) vengono ritentate ``max_retries`` volte con
-    backoff esponenziale; le scritture (creazione cartella, spostamento) no, per
-    non duplicare effetti.
+    errori transitori (429/5xx, 403 per limite di frequenza, o rete) vengono ritentate
+    ``max_retries`` volte con backoff esponenziale; le scritture (creazione cartella,
+    spostamento) no, per non duplicare effetti.
+
+    Dopo ogni :meth:`list_statement_files`, ``ignored_items`` contiene le voci saltate
+    (percorso da mostrare, motivo in italiano): scorciatoie e cartelle di secondo livello.
     """
 
     def __init__(
@@ -139,6 +179,7 @@ class GoogleDriveInbox:
         self._retry_backoff_seconds = retry_backoff_seconds
         self._sleep = sleep_func
         self._service_folder_ids: dict[str, str] = {}
+        self.ignored_items: list[tuple[str, str]] = []
 
     @classmethod
     def from_service_account(
@@ -173,20 +214,23 @@ class GoogleDriveInbox:
     def check_access(self) -> DriveFolderInfo:
         """Verifica che la cartella inbox esista, sia una cartella e sia raggiungibile.
 
-        ``can_add_children`` e' False se il service account ha solo accesso in lettura:
-        in quel caso gli spostamenti in ``Importati`` / ``Non_importati`` falliranno.
+        ``can_add_children`` e' False se il service account ha solo accesso in lettura;
+        ``can_move_children`` e' False se puo' aggiungere file ma non spostarli (ruolo
+        "Collaboratore" in un Drive condiviso). In entrambi i casi gli spostamenti in
+        ``Importati`` / ``Non_importati`` falliranno. ``in_shared_drive`` indica se la
+        cartella sta in un Drive condiviso.
         """
         response = self._send(
             "GET",
             f"/files/{self.folder_id}",
             params={
-                "fields": "id,name,mimeType,capabilities(canAddChildren)",
+                "fields": FOLDER_INFO_FIELDS,
                 "supportsAllDrives": "true",
             },
             action="Lettura della cartella Drive",
             raise_for_status=False,
         )
-        if response.status_code in (401, 403, 404):
+        if response.status_code in (401, 403, 404) and not _is_rate_limited(response):
             raise DriveInboxError(
                 f"Cartella Drive {self.folder_id} non accessibile "
                 f"(HTTP {response.status_code}: {_short_error_body(response)}). "
@@ -204,15 +248,30 @@ class GoogleDriveInbox:
                 "parte finale dell'URL https://drive.google.com/drive/folders/<ID>"
             )
         capabilities = payload.get("capabilities")
-        can_add_children = bool(
-            isinstance(capabilities, Mapping) and capabilities.get("canAddChildren")
-        )
+        if not isinstance(capabilities, Mapping):
+            capabilities = {}
+        can_add_children = bool(capabilities.get("canAddChildren"))
+        can_move_children = bool(capabilities.get("canMoveChildrenWithinDrive", True))
         return DriveFolderInfo(
             id=str(payload.get("id") or self.folder_id),
             name=name,
             can_add_children=can_add_children,
             service_account_email=self.service_account_email,
+            can_move_children=can_move_children,
+            in_shared_drive=bool(payload.get("driveId")),
         )
+
+    def ensure_service_folders(self) -> dict[str, str]:
+        """Trova (o, se possibile, crea) entrambe le cartelle di servizio sotto l'inbox.
+
+        Restituisce ``{nome cartella: id}``. Se una cartella manca e Drive non permette
+        di crearla (tipico dei service account recenti, che non possono possedere file),
+        solleva DriveInboxError con l'indicazione di crearle a mano.
+        """
+        return {
+            folder_name: self._ensure_service_folder(folder_name)
+            for folder_name in (self.processed_folder_name, self.rejected_folder_name)
+        }
 
     def list_statement_files(self) -> list[DriveFile]:
         """Elenca i file da importare, ordinati per (data di modifica, nome).
@@ -220,8 +279,11 @@ class GoogleDriveInbox:
         - figli diretti della cartella inbox (``folder_hint=None``);
         - figli diretti di ogni sottocartella diversa da quelle di servizio
           (``folder_hint`` = nome della sottocartella), un solo livello;
-        - cartelle e scorciatoie non sono mai restituite come file.
+        - cartelle e scorciatoie non sono mai restituite come file: scorciatoie (a
+          qualsiasi livello letto) e cartelle di secondo livello finiscono in
+          ``ignored_items`` (azzerato a ogni chiamata) con il motivo.
         """
+        self.ignored_items = []
         service_names = {
             self.processed_folder_name.casefold(),
             self.rejected_folder_name.casefold(),
@@ -237,6 +299,9 @@ class GoogleDriveInbox:
                     self._service_folder_ids.setdefault(folder_key, str(item["id"]))
                     continue
                 files.extend(self._files_in_subfolder(str(item["id"]), name))
+                continue
+            if mime_type == SHORTCUT_MIME:
+                self._record_ignored(name or str(item["id"]), SHORTCUT_IGNORED_REASON)
                 continue
             drive_file = self._to_drive_file(item, parent_id=self.folder_id, folder_hint=None)
             if drive_file is not None:
@@ -276,6 +341,11 @@ class GoogleDriveInbox:
                 action=action,
             )
             local_name = sanitize_file_name(file.name)
+            # Il parser sceglie dal suffisso: un export valido rinominato senza estensione
+            # (o con un punto nel nome, es. "Movimenti 30.11.2026") la riprende dal MIME.
+            expected_suffix = _EXTENSION_BY_MIME.get(file.mime_type)
+            if expected_suffix and Path(local_name).suffix.lower() not in _EXCEL_SUFFIXES:
+                local_name = sanitize_file_name(f"{local_name}{expected_suffix}")
 
         target_dir = Path(destination_dir) / sanitize_file_name(file.id)
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -286,6 +356,38 @@ class GoogleDriveInbox:
             extra={"drive_file_id": file.id, "local_path": str(target_path)},
         )
         return target_path
+
+    def get_file_state(self, file: DriveFile) -> DriveFileState:
+        """Legge genitori, data di modifica, checksum e stato cestino attuali del file."""
+        action = f"Verifica di '{file.name}' su Drive"
+        response = self._send(
+            "GET",
+            f"/files/{file.id}",
+            params={"fields": FILE_STATE_FIELDS, "supportsAllDrives": "true"},
+            action=action,
+            raise_for_status=False,
+        )
+        if response.status_code == 404:
+            raise DriveInboxError(
+                f"{action}: file non piu' presente su Drive (eliminato o non piu' condiviso "
+                f"con il service account; HTTP 404: {_short_error_body(response)})"
+            )
+        self._raise_for_status(response, action)
+        payload = self._json(response, action)
+        raw_parents = payload.get("parents")
+        parents = (
+            tuple(str(parent) for parent in raw_parents if parent)
+            if isinstance(raw_parents, list)
+            else ()
+        )
+        modified_time = payload.get("modifiedTime")
+        md5_checksum = payload.get("md5Checksum")
+        return DriveFileState(
+            parents=parents,
+            modified_time=str(modified_time) if modified_time else None,
+            md5_checksum=str(md5_checksum) if md5_checksum else None,
+            trashed=payload.get("trashed") is True,
+        )
 
     def move_to_processed(self, file: DriveFile) -> None:
         self._move(file, self.processed_folder_name)
@@ -298,12 +400,31 @@ class GoogleDriveInbox:
     def _files_in_subfolder(self, folder_id: str, folder_name: str) -> list[DriveFile]:
         files: list[DriveFile] = []
         for item in self._list_children(folder_id):
-            if str(item.get("mimeType") or "") == FOLDER_MIME:
+            mime_type = str(item.get("mimeType") or "")
+            name = str(item.get("name") or item["id"])
+            if mime_type == FOLDER_MIME:
+                self._record_ignored(
+                    f"{folder_name}/{name}/",
+                    "cartella di secondo livello non letta: sposta i file direttamente in "
+                    f"'{folder_name}/' o nell'inbox",
+                )
+                continue
+            if mime_type == SHORTCUT_MIME:
+                self._record_ignored(f"{folder_name}/{name}", SHORTCUT_IGNORED_REASON)
                 continue
             drive_file = self._to_drive_file(item, parent_id=folder_id, folder_hint=folder_name)
             if drive_file is not None:
                 files.append(drive_file)
         return files
+
+    def _record_ignored(self, display_path: str, reason: str) -> None:
+        self.ignored_items.append((display_path, reason))
+        LOGGER.warning(
+            "Drive item ignored: %s (%s)",
+            display_path,
+            reason,
+            extra={"drive_path": display_path, "reason": reason},
+        )
 
     @staticmethod
     def _to_drive_file(
@@ -316,6 +437,7 @@ class GoogleDriveInbox:
         if mime_type in (FOLDER_MIME, SHORTCUT_MIME):
             return None
         modified_time = item.get("modifiedTime")
+        md5_checksum = item.get("md5Checksum")
         return DriveFile(
             id=str(item["id"]),
             name=str(item.get("name") or item["id"]),
@@ -324,6 +446,7 @@ class GoogleDriveInbox:
             parent_id=parent_id,
             folder_hint=folder_hint,
             modified_time=str(modified_time) if modified_time else None,
+            md5_checksum=str(md5_checksum) if md5_checksum else None,
         )
 
     def _list_children(self, folder_id: str) -> list[Mapping[str, Any]]:
@@ -411,6 +534,14 @@ class GoogleDriveInbox:
             exact = [item for item in found if item.get("name") == folder_name]
             folder_id = str((exact or found)[0]["id"])
         else:
+            folder_id = self._create_service_folder(folder_name)
+
+        self._service_folder_ids[cache_key] = folder_id
+        return folder_id
+
+    def _create_service_folder(self, folder_name: str) -> str:
+        action = f"Creazione della cartella '{folder_name}'"
+        try:
             response = self._send(
                 "POST",
                 "/files",
@@ -420,18 +551,33 @@ class GoogleDriveInbox:
                     "mimeType": FOLDER_MIME,
                     "parents": [self.folder_id],
                 },
-                action=f"Creazione della cartella '{folder_name}'",
+                action=action,
+                raise_for_status=False,
             )
-            created = self._json(response, f"Creazione della cartella '{folder_name}'")
-            if not created.get("id"):
-                raise DriveInboxError(
-                    f"Creazione della cartella '{folder_name}': risposta Drive senza id"
-                )
-            folder_id = str(created["id"])
-            LOGGER.info("Drive service folder created", extra={"folder_name": folder_name})
+        except DriveInboxError as exc:
+            raise DriveInboxError(f"{exc}. {self._service_folders_hint()}") from exc
+        if not 200 <= response.status_code < 300:
+            if _is_rate_limited(response):
+                self._raise_for_status(response, action)
+            raise DriveInboxError(
+                f"{action}: HTTP {response.status_code}: {_short_error_body(response)}. "
+                f"{self._service_folders_hint()}"
+            )
+        created = self._json(response, action)
+        if not created.get("id"):
+            raise DriveInboxError(
+                f"{action}: risposta Drive senza id. {self._service_folders_hint()}"
+            )
+        LOGGER.info("Drive service folder created", extra={"folder_name": folder_name})
+        return str(created["id"])
 
-        self._service_folder_ids[cache_key] = folder_id
-        return folder_id
+    def _service_folders_hint(self) -> str:
+        return (
+            f"Crea a mano le sottocartelle '{self.processed_folder_name}' e "
+            f"'{self.rejected_folder_name}' dentro la cartella inbox (i service account "
+            "recenti non possono possedere file su Drive, quindi non riescono a crearle), "
+            "poi riprova."
+        )
 
     def _send(
         self,
@@ -465,7 +611,10 @@ class GoogleDriveInbox:
                     "Verifica il file JSON del service account e l'orologio di sistema."
                 ) from exc
 
-            if response.status_code in RETRYABLE_STATUS_CODES and not is_last_attempt:
+            retryable = response.status_code in RETRYABLE_STATUS_CODES or _is_rate_limited(
+                response
+            )
+            if retryable and not is_last_attempt:
                 self._wait_before_retry(attempt, action, f"HTTP {response.status_code}")
                 continue
             if raise_for_status:
@@ -485,6 +634,13 @@ class GoogleDriveInbox:
         status = response.status_code
         if 200 <= status < 300:
             return
+        if _is_rate_limited(response):
+            # Throttling temporaneo: non e' un problema di condivisione, il suggerimento
+            # "condividi come Editor" sarebbe fuorviante.
+            raise DriveInboxError(
+                f"{action}: limite di richieste Google Drive temporaneamente superato "
+                f"(HTTP {status}: {_short_error_body(response)}). Riprova tra qualche minuto."
+            )
         message = f"{action}: HTTP {status}: {_short_error_body(response)}"
         if status in (401, 403, 404):
             message = f"{message}. {self._access_hint()}"
@@ -539,6 +695,29 @@ def sanitize_file_name(name: str) -> str:
         else:
             cleaned = cleaned[:_MAX_FILE_NAME_CHARS].rstrip(". ")
     return cleaned
+
+
+def _is_rate_limited(response: ResponseLike) -> bool:
+    """True per HTTP 429 o per un 403 di Drive con reason ``(user)RateLimitExceeded``."""
+    if response.status_code == 429:
+        return True
+    if response.status_code != 403:
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    error = payload.get("error") if isinstance(payload, Mapping) else None
+    if not isinstance(error, Mapping):
+        return False
+    reasons: list[str] = []
+    for key in ("errors", "details"):
+        entries = error.get(key)
+        if isinstance(entries, list):
+            reasons.extend(
+                str(entry.get("reason") or "") for entry in entries if isinstance(entry, Mapping)
+            )
+    return any(reason.replace("_", "").casefold() in _RATE_LIMIT_REASONS for reason in reasons)
 
 
 def _short_error_body(response: ResponseLike) -> str:

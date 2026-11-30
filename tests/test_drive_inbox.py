@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,9 +16,12 @@ from wheresmymoney.drive_inbox import (
     DRIVE_SCOPE,
     FOLDER_MIME,
     GOOGLE_SHEET_MIME,
+    SHORTCUT_IGNORED_REASON,
     SHORTCUT_MIME,
+    XLS_MIME,
     XLSX_MIME,
     DriveFile,
+    DriveFileState,
     DriveInboxError,
     GoogleDriveInbox,
     escape_query_value,
@@ -178,7 +182,7 @@ def test_list_statement_files_follows_pagination_with_drive_v3_params() -> None:
     first, second = session.calls("GET", "/files")
     assert first.params == {
         "q": f"'{INBOX_ID}' in parents and trashed = false",
-        "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,parents)",
+        "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum,parents)",
         "pageSize": "1000",
         "supportsAllDrives": "true",
         "includeItemsFromAllDrives": "true",
@@ -205,7 +209,8 @@ def test_list_statement_files_reads_one_level_of_subfolders_with_hint() -> None:
         }
     )
 
-    files = _inbox(session).list_statement_files()
+    inbox = _inbox(session)
+    files = inbox.list_statement_files()
 
     by_id = {item.id: item for item in files}
     assert set(by_id) == {"root-file", "lisa-file"}
@@ -215,6 +220,8 @@ def test_list_statement_files_reads_one_level_of_subfolders_with_hint() -> None:
     assert by_id["lisa-file"].parent_id == "sub-lisa"
     queried = [request.params["q"] for request in session.calls("GET", "/files")]
     assert not any(query.startswith("'nested'") for query in queried)
+    # La cartella di secondo livello non viene letta, ma viene segnalata.
+    assert [path for path, _reason in inbox.ignored_items] == ["Lisa/Archivio/"]
 
 
 def test_list_statement_files_skips_service_folders_and_shortcuts() -> None:
@@ -242,6 +249,8 @@ def test_list_statement_files_skips_service_folders_and_shortcuts() -> None:
     assert [item.id for item in files] == ["ok"]
     queried = [request.params["q"] for request in session.calls("GET", "/files")]
     assert queried == [f"'{INBOX_ID}' in parents and trashed = false"]
+    # Le cartelle di servizio non sono "ignorate"; la scorciatoia si'.
+    assert inbox.ignored_items == [("scorciatoia", SHORTCUT_IGNORED_REASON)]
 
     # La cartella di servizio vista nell'elenco viene riusata senza ricerca ne' creazione.
     inbox.move_to_processed(files[0])
@@ -272,6 +281,92 @@ def test_list_statement_files_sorts_by_modified_time_then_name() -> None:
 
     assert [item.id for item in files] == ["unknown", "early-a", "early-b", "late"]
     assert files[0].modified_time is None
+
+
+def test_list_statement_files_reports_shortcuts_and_nested_folders(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # C6/C17: una scorciatoia nell'inbox e un file in inbox/Fineco/2026/ davano [] in silenzio.
+    session = FakeSession(
+        routes={
+            ("GET", "/files"): _children_handler(
+                {
+                    INBOX_ID: [
+                        [
+                            _item("short-root", "estratto_lisa.xlsx", SHORTCUT_MIME),
+                            _item("sub-fineco", "Fineco", FOLDER_MIME),
+                        ]
+                    ],
+                    "sub-fineco": [
+                        [
+                            _item("nested-2026", "2026", FOLDER_MIME),
+                            _item("short-sub", "ottobre.xlsx", SHORTCUT_MIME),
+                        ]
+                    ],
+                }
+            )
+        }
+    )
+    inbox = _inbox(session)
+
+    with caplog.at_level(logging.WARNING, logger=drive_inbox.LOGGER.name):
+        files = inbox.list_statement_files()
+
+    assert files == []
+    assert inbox.ignored_items == [
+        ("estratto_lisa.xlsx", SHORTCUT_IGNORED_REASON),
+        (
+            "Fineco/2026/",
+            "cartella di secondo livello non letta: sposta i file direttamente in "
+            "'Fineco/' o nell'inbox",
+        ),
+        ("Fineco/ottobre.xlsx", SHORTCUT_IGNORED_REASON),
+    ]
+    assert "scorciatoia Drive" in SHORTCUT_IGNORED_REASON
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 3
+    assert any("Fineco/2026/" in record.getMessage() for record in warnings)
+    # Il secondo livello non viene comunque letto.
+    queried = [request.params["q"] for request in session.calls("GET", "/files")]
+    assert not any(query.startswith("'nested-2026'") for query in queried)
+
+
+def test_ignored_items_are_reset_at_each_listing() -> None:
+    listings = [
+        [_item("short", "collegamento", SHORTCUT_MIME)],
+        [_item("ok", "comune_bpm.xlsx")],
+    ]
+    session = FakeSession(
+        routes={("GET", "/files"): lambda _request: FakeResponse(payload={"files": listings.pop(0)})}
+    )
+    inbox = _inbox(session)
+    assert inbox.ignored_items == []
+
+    inbox.list_statement_files()
+    assert [path for path, _reason in inbox.ignored_items] == ["collegamento"]
+
+    files = inbox.list_statement_files()
+    assert [item.id for item in files] == ["ok"]
+    assert inbox.ignored_items == []
+
+
+def test_list_statement_files_reads_md5_checksum() -> None:
+    # C7/C16: il checksum serve per accorgersi di un file sostituito dopo il piano.
+    item = _item("a", "mattia.xlsx")
+    item["md5Checksum"] = "0123456789abcdef"
+    session = FakeSession(
+        routes={
+            ("GET", "/files"): _children_handler(
+                {INBOX_ID: [[item, _item("sheet", "Lisa", GOOGLE_SHEET_MIME)]]}
+            )
+        }
+    )
+
+    files = {drive_file.id: drive_file for drive_file in _inbox(session).list_statement_files()}
+
+    assert files["a"].md5_checksum == "0123456789abcdef"
+    assert files["sheet"].md5_checksum is None
+    assert "md5Checksum" in session.requests[0].params["fields"]
 
 
 # --------------------------------------------------------------------------- download
@@ -329,6 +424,46 @@ def test_download_sanitizes_malicious_names_inside_destination(tmp_path: Path) -
 
     assert path == tmp_path / "evil" / "etc_passwd.xls"
     assert path.resolve().is_relative_to(tmp_path.resolve())
+
+
+@pytest.mark.parametrize(
+    ("name", "mime_type", "expected_local_name"),
+    [
+        # C9: export validi senza estensione o con un punto nel nome.
+        ("Estratto conto novembre", XLSX_MIME, "Estratto conto novembre.xlsx"),
+        ("Movimenti 30.11.2026", XLS_MIME, "Movimenti 30.11.2026.xls"),
+        # Nomi gia' con estensione Excel: invariati, anche se non coincide col MIME.
+        ("mattia.XLSX", XLSX_MIME, "mattia.XLSX"),
+        ("export.xls", XLSX_MIME, "export.xls"),
+        # MIME generici o sconosciuti: invariati.
+        ("movimenti", "application/octet-stream", "movimenti"),
+        ("estratto.pdf", "application/pdf", "estratto.pdf"),
+    ],
+)
+def test_download_binary_file_takes_extension_from_mime_type(
+    tmp_path: Path, name: str, mime_type: str, expected_local_name: str
+) -> None:
+    session = FakeSession(routes={("GET", "/files/f1"): FakeResponse(content=b"data")})
+
+    path = _inbox(session).download(_file("f1", name, mime_type), tmp_path)
+
+    assert path == tmp_path / "f1" / expected_local_name
+    assert path.read_bytes() == b"data"
+
+
+def test_download_xlsx_without_extension_is_parseable(tmp_path: Path) -> None:
+    from wheresmymoney.parsers import detect_parser
+
+    session = FakeSession(routes={("GET", "/files/f1"): FakeResponse(content=b"PK")})
+
+    path = _inbox(session).download(_file("f1", "Estratto conto novembre", XLSX_MIME), tmp_path)
+
+    assert path.suffix == ".xlsx"
+    # Prima della correzione detect_parser falliva con "Unsupported file extension".
+    try:
+        detect_parser(path)
+    except Exception as exc:  # contenuto finto: conta solo che non sia l'errore di estensione
+        assert "Unsupported file extension" not in str(exc)
 
 
 @pytest.mark.parametrize(
@@ -450,6 +585,223 @@ def test_move_error_is_reported_with_status_and_access_hint() -> None:
     assert len(session.calls("PATCH", "/files/f1")) == 1
 
 
+def _service_folder_search_handler(existing: dict[str, str]) -> Handler:
+    """Risponde alla ricerca per nome delle cartelle di servizio (``name = '<nome>' ...``)."""
+
+    def handler(request: RecordedRequest) -> FakeResponse:
+        query = request.params["q"]
+        for folder_name, folder_id in existing.items():
+            if query.startswith(f"name = '{folder_name}' "):
+                return FakeResponse(payload={"files": [{"id": folder_id, "name": folder_name}]})
+        return FakeResponse(payload={"files": []})
+
+    return handler
+
+
+def test_ensure_service_folders_finds_or_creates_both_and_caches() -> None:
+    session = FakeSession(
+        routes={
+            ("GET", "/files"): _service_folder_search_handler({"Importati": "done-id"}),
+            ("POST", "/files"): FakeResponse(payload={"id": "rejected-id", "name": "Non_importati"}),
+        }
+    )
+    inbox = _inbox(session)
+
+    folders = inbox.ensure_service_folders()
+
+    assert folders == {"Importati": "done-id", "Non_importati": "rejected-id"}
+    (create,) = session.calls("POST", "/files")
+    assert create.json == {"name": "Non_importati", "mimeType": FOLDER_MIME, "parents": [INBOX_ID]}
+    request_count = len(session.requests)
+
+    assert inbox.ensure_service_folders() == folders
+    assert len(session.requests) == request_count
+
+
+def test_ensure_service_folders_reuses_ids_seen_in_listing() -> None:
+    session = FakeSession(
+        routes={
+            ("GET", "/files"): _children_handler(
+                {
+                    INBOX_ID: [
+                        [
+                            _item("done", "Importati", FOLDER_MIME),
+                            _item("bad", "Non_importati", FOLDER_MIME),
+                        ]
+                    ]
+                }
+            )
+        }
+    )
+    inbox = _inbox(session)
+    inbox.list_statement_files()
+
+    assert inbox.ensure_service_folders() == {"Importati": "done", "Non_importati": "bad"}
+    assert len(session.requests) == 1
+
+
+def _storage_quota_403() -> FakeResponse:
+    return FakeResponse(
+        status_code=403,
+        payload={
+            "error": {
+                "code": 403,
+                "message": "Service Accounts do not have storage quota.",
+                "errors": [{"reason": "storageQuotaExceeded"}],
+            }
+        },
+    )
+
+
+def test_ensure_service_folders_creation_refused_asks_to_create_them_by_hand() -> None:
+    # C4: i service account recenti non possono possedere file: la creazione fallisce con 403.
+    session = FakeSession(
+        routes={
+            ("GET", "/files"): FakeResponse(payload={"files": []}),
+            ("POST", "/files"): _storage_quota_403(),
+        }
+    )
+
+    with pytest.raises(DriveInboxError) as excinfo:
+        _inbox(session).ensure_service_folders()
+
+    message = str(excinfo.value)
+    assert "Creazione della cartella 'Importati'" in message
+    assert "HTTP 403" in message
+    assert "storage quota" in message
+    assert "Crea a mano le sottocartelle 'Importati' e 'Non_importati'" in message
+    assert "service account recenti non possono possedere file su Drive" in message
+    # Il suggerimento generico di condivisione sarebbe fuorviante: l'Editor c'e' gia'.
+    assert "come Editor" not in message
+    assert len(session.calls("POST", "/files")) == 1
+
+
+def test_move_when_service_folder_cannot_be_created_asks_to_create_it_by_hand() -> None:
+    session = FakeSession(
+        routes={
+            ("GET", "/files"): FakeResponse(payload={"files": []}),
+            ("POST", "/files"): _storage_quota_403(),
+        }
+    )
+
+    with pytest.raises(DriveInboxError, match="Crea a mano le sottocartelle") as excinfo:
+        _inbox(session, rejected_folder_name="Scartati").move_to_rejected(_file("f1"))
+
+    assert "'Importati' e 'Scartati'" in str(excinfo.value)
+    assert session.calls("PATCH", "/files/f1") == []
+
+
+def test_service_folder_creation_network_error_also_hints_manual_creation() -> None:
+    class Session(FakeSession):
+        def request(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
+            if method == "POST":
+                raise requests.ConnectionError("connessione interrotta")
+            return super().request(method, url, **kwargs)
+
+    session = Session(routes={("GET", "/files"): FakeResponse(payload={"files": []})})
+
+    with pytest.raises(DriveInboxError) as excinfo:
+        _inbox(session).move_to_processed(_file("f1"))
+
+    message = str(excinfo.value)
+    assert "errore di rete" in message
+    assert "Crea a mano le sottocartelle" in message
+
+
+def test_service_folder_creation_without_id_hints_manual_creation() -> None:
+    session = FakeSession(
+        routes={
+            ("GET", "/files"): FakeResponse(payload={"files": []}),
+            ("POST", "/files"): FakeResponse(payload={"name": "Importati"}),
+        }
+    )
+
+    with pytest.raises(DriveInboxError, match="senza id.*Crea a mano"):
+        _inbox(session).ensure_service_folders()
+
+
+# --------------------------------------------------------------------------- stato del file
+
+
+def test_get_file_state_reads_current_metadata() -> None:
+    # C7/C16: apply deve poter verificare che il file sia ancora quello visto dal piano.
+    session = FakeSession(
+        routes={
+            ("GET", "/files/f1"): FakeResponse(
+                payload={
+                    "id": "f1",
+                    "parents": [INBOX_ID],
+                    "modifiedTime": "2026-11-01T10:00:00.000Z",
+                    "md5Checksum": "abc123",
+                    "trashed": False,
+                }
+            )
+        }
+    )
+
+    state = _inbox(session).get_file_state(_file("f1"))
+
+    assert state == DriveFileState(
+        parents=(INBOX_ID,),
+        modified_time="2026-11-01T10:00:00.000Z",
+        md5_checksum="abc123",
+        trashed=False,
+    )
+    (request,) = session.requests
+    assert request.params == {
+        "fields": "id,parents,modifiedTime,md5Checksum,trashed",
+        "supportsAllDrives": "true",
+    }
+
+
+def test_get_file_state_detects_trashed_moved_file_without_checksum() -> None:
+    session = FakeSession(
+        routes={
+            ("GET", "/files/sheet"): FakeResponse(
+                payload={"id": "sheet", "parents": ["sub-lisa"], "trashed": True}
+            )
+        }
+    )
+
+    state = _inbox(session).get_file_state(_file("sheet", "Lisa", GOOGLE_SHEET_MIME))
+
+    assert state.parents == ("sub-lisa",)
+    assert INBOX_ID not in state.parents
+    assert state.trashed is True
+    assert state.modified_time is None
+    assert state.md5_checksum is None
+
+
+def test_get_file_state_missing_file_raises_clear_error() -> None:
+    session = FakeSession(
+        routes={
+            ("GET", "/files/gone"): FakeResponse(
+                status_code=404,
+                payload={"error": {"code": 404, "message": "File not found: gone."}},
+            )
+        }
+    )
+
+    with pytest.raises(DriveInboxError, match="file non piu' presente su Drive") as excinfo:
+        _inbox(session).get_file_state(_file("gone", "mattia.xlsx"))
+
+    assert "'mattia.xlsx'" in str(excinfo.value)
+    assert len(session.requests) == 1
+
+
+def test_get_file_state_other_errors_keep_status() -> None:
+    session = FakeSession(
+        routes={
+            ("GET", "/files/f1"): FakeResponse(
+                status_code=403, payload={"error": {"message": "The user does not have access"}}
+            )
+        }
+    )
+
+    with pytest.raises(DriveInboxError, match="HTTP 403"):
+        _inbox(session).get_file_state(_file("f1"))
+
+
 # --------------------------------------------------------------------------- check_access & errori
 
 
@@ -473,10 +825,65 @@ def test_check_access_returns_folder_info() -> None:
     assert info.name == "Estratti conto"
     assert info.can_add_children is True
     assert info.service_account_email == SA_EMAIL
+    # Capability di spostamento assente: si assume True; nessun driveId: "Il mio Drive".
+    assert info.can_move_children is True
+    assert info.in_shared_drive is False
     assert session.requests[0].params == {
-        "fields": "id,name,mimeType,capabilities(canAddChildren)",
+        "fields": "id,name,mimeType,driveId,capabilities(canAddChildren,canMoveChildrenWithinDrive)",
         "supportsAllDrives": "true",
     }
+
+
+def test_check_access_reports_shared_drive_contributor_that_cannot_move() -> None:
+    # C5: un "Collaboratore" di un Drive condiviso puo' aggiungere file ma non spostarli.
+    session = FakeSession(
+        routes={
+            ("GET", f"/files/{INBOX_ID}"): FakeResponse(
+                payload={
+                    "id": INBOX_ID,
+                    "name": "Estratti conto",
+                    "mimeType": FOLDER_MIME,
+                    "driveId": "0ASharedDrive",
+                    "capabilities": {
+                        "canAddChildren": True,
+                        "canMoveChildrenWithinDrive": False,
+                    },
+                }
+            )
+        }
+    )
+
+    info = _inbox(session).check_access()
+
+    assert info.can_add_children is True
+    assert info.can_move_children is False
+    assert info.in_shared_drive is True
+
+
+def test_check_access_my_drive_editor_can_move() -> None:
+    session = FakeSession(
+        routes={
+            ("GET", f"/files/{INBOX_ID}"): FakeResponse(
+                payload={
+                    "id": INBOX_ID,
+                    "name": "Estratti conto",
+                    "mimeType": FOLDER_MIME,
+                    "capabilities": {
+                        "canAddChildren": True,
+                        "canMoveChildrenWithinDrive": True,
+                    },
+                }
+            )
+        }
+    )
+
+    info = _inbox(session).check_access()
+
+    assert (info.can_add_children, info.can_move_children, info.in_shared_drive) == (
+        True,
+        True,
+        False,
+    )
 
 
 def test_check_access_reports_read_only_folder() -> None:
@@ -594,6 +1001,102 @@ def test_writes_are_not_retried() -> None:
         _inbox(session).move_to_processed(_file())
 
     assert len(session.calls("POST", "/files")) == 1
+
+
+def _rate_limit_403(reason: str = "userRateLimitExceeded", *, in_details: bool = False) -> FakeResponse:
+    error: dict[str, Any] = {"code": 403, "message": "User Rate Limit Exceeded"}
+    if in_details:
+        error["details"] = [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason}]
+    else:
+        error["errors"] = [{"domain": "usageLimits", "reason": reason}]
+    return FakeResponse(status_code=403, payload={"error": error})
+
+
+@pytest.mark.parametrize(
+    "throttled",
+    [
+        _rate_limit_403("userRateLimitExceeded"),
+        _rate_limit_403("rateLimitExceeded"),
+        _rate_limit_403("RATE_LIMIT_EXCEEDED", in_details=True),
+    ],
+)
+def test_get_requests_are_retried_on_403_rate_limit(throttled: FakeResponse) -> None:
+    # C8: Drive segnala il throttling anche come 403: va ritentato come un 429.
+    sleeps: list[float] = []
+    session = FakeSession(
+        routes={("GET", "/files"): [throttled, FakeResponse(payload={"files": [_item("a", "a.xlsx")]})]}
+    )
+
+    files = _inbox(session, sleep_func=sleeps.append, retry_backoff_seconds=0.5).list_statement_files()
+
+    assert [item.id for item in files] == ["a"]
+    assert sleeps == [0.5]
+
+
+def test_persistent_403_rate_limit_is_not_reported_as_sharing_problem() -> None:
+    session = FakeSession(routes={("GET", "/files"): _rate_limit_403()})
+
+    with pytest.raises(DriveInboxError) as excinfo:
+        _inbox(session, max_retries=2).list_statement_files()
+
+    message = str(excinfo.value)
+    assert len(session.requests) == 3
+    assert "HTTP 403" in message
+    assert "User Rate Limit Exceeded" in message
+    assert "Riprova tra qualche minuto" in message
+    assert "come Editor" not in message
+    assert SA_EMAIL not in message
+
+
+def test_check_access_retries_403_rate_limit_without_sharing_hint() -> None:
+    folder = FakeResponse(
+        payload={"id": INBOX_ID, "name": "Inbox", "mimeType": FOLDER_MIME, "capabilities": {}}
+    )
+    session = FakeSession(routes={("GET", f"/files/{INBOX_ID}"): [_rate_limit_403(), folder]})
+    assert _inbox(session).check_access().name == "Inbox"
+
+    session = FakeSession(routes={("GET", f"/files/{INBOX_ID}"): _rate_limit_403()})
+    with pytest.raises(DriveInboxError) as excinfo:
+        _inbox(session, max_retries=1).check_access()
+    assert len(session.requests) == 2
+    assert "non accessibile" not in str(excinfo.value)
+    assert "come Editor" not in str(excinfo.value)
+
+
+def test_403_permission_errors_are_not_retried() -> None:
+    session = FakeSession(
+        routes={
+            ("GET", "/files"): FakeResponse(
+                status_code=403,
+                payload={
+                    "error": {
+                        "message": "Insufficient permissions",
+                        "errors": [{"reason": "insufficientFilePermissions"}],
+                    }
+                },
+            )
+        }
+    )
+
+    with pytest.raises(DriveInboxError, match="come Editor"):
+        _inbox(session, max_retries=2).list_statement_files()
+
+    assert len(session.requests) == 1
+
+
+def test_rate_limited_writes_are_not_retried_and_not_misdiagnosed() -> None:
+    session = FakeSession(
+        routes={
+            ("GET", "/files"): FakeResponse(payload={"files": []}),
+            ("POST", "/files"): _rate_limit_403(),
+        }
+    )
+
+    with pytest.raises(DriveInboxError, match="Riprova tra qualche minuto") as excinfo:
+        _inbox(session).ensure_service_folders()
+
+    assert len(session.calls("POST", "/files")) == 1
+    assert "Crea a mano" not in str(excinfo.value)
 
 
 def test_network_errors_become_drive_inbox_errors() -> None:
