@@ -217,6 +217,17 @@ Checklist operativa per implementare il MVP come pipeline CLI interattiva append
 - [ ] Inserire nel contesto dell'LLM un csv con i dati categorizzati dell'anno scorso per migliorare la precisione
 - [ ] Inserire nel system prompt una descrizione delle categorie e delle nostre vite (dove lavoriamo etc) 
 
+14. Import automatico da Drive
+
+- [x] Cartella Google Drive di inbox letta con lo stesso Service Account (Drive API v3) e configurata in `config/auto_import.json`
+- [x] Riconoscimento automatico del tab: sottocartella > `content_markers` > `filename_patterns` > sovrapposizione con i movimenti gia' nel foglio
+- [x] Deduplica (multiset su data valuta + importo + descrizione) sia in fase di piano sia al momento dell'append
+- [x] Categorie: regole deterministiche -> storico del foglio -> Gemini con esempi simili dallo storico -> revisione di Claude
+- [x] Piano JSON salvato su disco e comandi non interattivi `check` / `plan` / `review` / `set-category` / `apply` / `run`
+- [x] File spostati in `Importati` o `Non_importati`; i file in errore restano nell'inbox per il prossimo giro
+- [x] Skill Claude Code `importa-estratti-conto` che esegue tutto senza fare domande
+- [x] Test con fake di Drive, parser, LLM e writer
+
 
 **Out of scope del MVP**
 
