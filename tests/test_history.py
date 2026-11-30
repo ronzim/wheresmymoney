@@ -320,28 +320,49 @@ def test_load_sheet_history_propagates_unexpected_header() -> None:
         (
             "PAGAMENTO POS 12,50 EUR DEL 03/11/2026 ORE 12:31 CARTA N. ****1234 "
             "ESSELUNGA BERGAMO",
-            "esselunga bergamo",
+            "pos esselunga bergamo",
         ),
-        ("Pagam. c/less Apple Pay 04/11 CONAD CURNO", "conad curno"),
+        ("Pagam. c/less Apple Pay 04/11 CONAD CURNO", "pos conad curno"),
         (
             "PAGOBANCOMAT 05/11/26 ORE 09.12 CARTA XXXX XXXX XXXX 9876 CONAD SUPERSTORE",
-            "conad superstore",
+            "pos conad superstore",
         ),
         (
             "ADDEBITO DIRETTO SDD ENEL ENERGIA S.P.A. CODICE MANDATO IT12ABC0000123",
-            "enel energia",
+            "sdd enel energia",
         ),
         (
             "BONIFICO A FAVORE DI Mario Rossi CRO 1234567 causale: affitto",
-            "mario rossi affitto",
+            "bonifico mario rossi affitto",
         ),
         ("Caffè Città", "caffe citta"),
         ("PAYPAL *NETFLIX 35314369001", "paypal netflix"),
         ("RATA MUTUO N. 123456 NOVEMBRE 2026", "rata mutuo"),
         ("uno due tre quattro cinque sei sette otto", "uno due tre quattro cinque sei"),
-        ("POS 12/11/2026 ORE 12:00 CARTA ****1234", ""),
+        (
+            "PAGAMENTO POS uno due tre quattro cinque sei sette",
+            "pos uno due tre quattro cinque sei",
+        ),
+        ("POS 12/11/2026 ORE 12:00 CARTA ****1234", "pos"),
+        ("12/11/2026 ORE 12:00 CARTA ****1234", ""),
         ("", ""),
         ("   ", ""),
+        # Tipo di operazione come primo token.
+        (
+            "PRELIEVO BANCOMAT 05/10/2026 ORE 10:00 CARTA ****1234 BERGAMO",
+            "prelievo bergamo",
+        ),
+        ("ATM withdrawal Bergamo", "prelievo atm bergamo"),
+        ("BANCOMAT 05/10 BERGAMO", "prelievo bergamo"),
+        ("PAGAMENTO BANCOMAT CONAD", "pos conad"),
+        ("PAGAMENTO POS ATM MILANO", "pos atm milano"),
+        ("GIROCONTO A CONTO DEPOSITO", "bonifico conto deposito"),
+        # Esercenti brevi con cifre o "&".
+        ("SDD A2A ENERGIA", "sdd a2a energia"),
+        ("PAGAMENTO POS H&M BERGAMO", "pos hm bergamo"),
+        ("PAGAMENTO POS C & A ORIO", "pos ca orio"),
+        ("7ELEVEN 1234 X1", "7eleven x1"),
+        ("NEGOZIO AB123 2026", "negozio"),
     ],
 )
 def test_normalize_merchant_key_examples(description: str, expected: str) -> None:
@@ -356,7 +377,47 @@ def test_normalize_merchant_key_collapses_variable_pos_details() -> None:
         "Pagamento POS 8,00 EUR del 17/12/2026 ore 13:05 carta ****5678 Lavetti Dalmine"
     )
 
-    assert first == second == "lavetti dalmine"
+    assert first == second == "pos lavetti dalmine"
+
+
+def test_normalize_merchant_key_separates_withdrawals_from_payments_in_same_city() -> None:
+    withdrawal = normalize_merchant_key(
+        "PRELIEVO BANCOMAT 05/10/2026 ORE 10:00 CARTA ****1234 BERGAMO"
+    )
+    fuel = normalize_merchant_key(
+        "PAGAMENTO POS 45,00 EUR DEL 05/10/2026 ORE 10:00 CARTA ****1234 PRESSO Q8 BERGAMO"
+    )
+    clothes = normalize_merchant_key("PAGAMENTO POS H&M BERGAMO")
+    shop = normalize_merchant_key("PAGAMENTO POS 12,00 EUR CARTA ****1234 BERGAMO")
+
+    assert withdrawal == "prelievo bergamo"
+    assert fuel == "pos q8 bergamo"
+    assert clothes == "pos hm bergamo"
+    assert shop == "pos bergamo"
+    assert len({withdrawal, fuel, clothes, shop}) == 4
+
+
+def test_normalize_merchant_key_keeps_transfer_reason_after_beneficiary() -> None:
+    prefix = (
+        "BONIFICO SEPA ISTANTANEO TRN 0306912345678901234567 BENEF. "
+        "Lozza Lisa Ronzoni Mattia PER "
+    )
+
+    home = normalize_merchant_key(prefix + "spese casa")
+    medical = normalize_merchant_key(prefix + "spese mediche")
+
+    assert home == "bonifico lozza lisa ronzoni mattia spese casa"
+    assert medical == "bonifico lozza lisa ronzoni mattia spese mediche"
+
+
+def test_transaction_types_are_stop_words() -> None:
+    # Il tipo non puo' comparire tra i token dell'esercente: merchant_tokens
+    # puo' quindi togliere senza ambiguita' il primo token.
+    assert history_module.TRANSACTION_TYPES <= history_module.MERCHANT_KEY_STOP_WORDS
+    assert history_module.merchant_tokens("pos esselunga bergamo") == ("esselunga", "bergamo")
+    assert history_module.merchant_tokens("prelievo") == ()
+    assert history_module.merchant_tokens("esselunga") == ("esselunga",)
+    assert history_module.merchant_tokens("") == ()
 
 
 # --- HistoryIndex.confident_category -----------------------------------------
@@ -372,7 +433,7 @@ def test_confident_category_assigns_unanimous_merchant_on_same_tab() -> None:
         category="Spesa",
         occurrences=3,
         agreement=1.0,
-        merchant_key="esselunga bergamo",
+        merchant_key="pos esselunga bergamo",
         scope="tab",
     )
 
@@ -413,8 +474,8 @@ def test_confident_category_ignores_rows_with_opposite_sign() -> None:
 
 
 def test_confident_category_counts_rows_without_amount_for_any_sign() -> None:
-    rows = [_row("ENEL ENERGIA", "Bollette", amount=None)] * 2
-    rows += [_row("ENEL ENERGIA", "Bollette", amount="-80.00")]
+    rows = [_row("SDD ENEL ENERGIA", "Bollette", amount=None)] * 2
+    rows += [_row("ADDEBITO DIRETTO ENEL ENERGIA", "Bollette", amount="-80.00")]
     index = HistoryIndex(rows, settings=_settings())
 
     match = index.confident_category(_tx("ADDEBITO SDD ENEL ENERGIA", "-75.00"))
@@ -472,10 +533,45 @@ def test_confident_category_ignores_fallback_and_empty_categories() -> None:
 
 def test_confident_category_without_merchant_key_returns_none() -> None:
     rows = [_row("POS 01/11", "Spesa")] * 5
+    rows += [_row("12/11 ORE 10:00", "Spesa")] * 5
     index = HistoryIndex(rows, settings=_settings())
 
+    # "pos" e' una chiave con il solo tipo di operazione: nessun esercente.
     assert index.confident_category(_tx("POS 02/11 ORE 12:00")) is None
+    assert index.confident_category(_tx("02/11 ORE 12:00")) is None
     assert index.confident_category(_tx("SCONOSCIUTO")) is None
+
+
+def test_confident_category_does_not_give_withdrawal_category_to_card_payments() -> None:
+    withdrawals = [
+        _row(f"PRELIEVO BANCOMAT 0{day}/10/2026 ORE 10:00 CARTA ****1234 BERGAMO", "Contanti")
+        for day in range(1, 5)
+    ]
+    index = HistoryIndex(withdrawals, settings=_settings())
+
+    fuel = _tx("PAGAMENTO POS 45,00 EUR DEL 05/10/2026 CARTA ****1234 PRESSO Q8 BERGAMO")
+    clothes = _tx("PAGAMENTO POS H&M BERGAMO")
+    other_withdrawal = _tx("PRELIEVO BANCOMAT 09/11/2026 ORE 18:00 CARTA ****1234 BERGAMO")
+
+    assert index.confident_category(fuel) is None
+    assert index.confident_category(clothes) is None
+    match = index.confident_category(other_withdrawal)
+    assert match is not None
+    assert (match.category, match.merchant_key) == ("Contanti", "prelievo bergamo")
+
+
+def test_confident_category_ignores_keys_with_only_the_transaction_type() -> None:
+    rows = [_row(f"PRELIEVO 0{day}/11 CARTA ****1234", "Contanti") for day in range(1, 6)]
+    index = HistoryIndex(rows, settings=_settings())
+
+    transaction = _tx("PRELIEVO 09/11 CARTA ****5678")
+
+    assert normalize_merchant_key(transaction.original_description) == "prelievo"
+    assert index.confident_category(transaction) is None
+    # Restano disponibili come esempi per l'LLM.
+    assert [example.assigned_category for example in index.similar_examples(transaction)] == [
+        "Contanti"
+    ]
 
 
 # --- HistoryIndex.similar_examples -------------------------------------------
@@ -492,13 +588,28 @@ def test_similar_examples_puts_exact_merchant_before_similar_ones() -> None:
 
     examples = index.similar_examples(_tx("POS ESSELUNGA CURNO", tab="Mattia"))
 
-    # Chiave identica (altro tab e segno) > Jaccard 2/3 > Jaccard 1/2; "conad curno"
-    # condivide un solo token su tre (1/3 < 0.34) ed e' scartato.
+    # Stessi token dell'esercente (Jaccard 1: il tipo "pos" non conta, anche se di
+    # altro tab e segno) > Jaccard 2/3 > Jaccard 1/2; "conad curno" condivide un
+    # solo token su tre (1/3 < 0.34) ed e' scartato.
     assert [example.original_description for example in examples] == [
         "ESSELUNGA CURNO",
         "ESSELUNGA CURNO NORD",
         "ESSELUNGA",
     ]
+
+
+def test_similar_examples_prefers_same_transaction_type_for_same_merchant() -> None:
+    rows = [
+        _row("BONIFICO A FAVORE DI MARIO ROSSI", "Regali", value_date=date(2026, 6, 1)),
+        _row("SDD MARIO ROSSI", "Affitto", value_date=date(2025, 1, 1)),
+    ]
+    index = HistoryIndex(rows, settings=_settings())
+
+    examples = index.similar_examples(_tx("ADDEBITO DIRETTO MARIO ROSSI"))
+
+    # Chiave identica ("sdd mario rossi") prima dello stesso esercente con
+    # un altro tipo di operazione, anche se piu' vecchia.
+    assert [example.assigned_category for example in examples] == ["Affitto", "Regali"]
 
 
 def test_similar_examples_returns_example_fields() -> None:
@@ -659,7 +770,7 @@ def test_similar_examples_scale_to_large_history() -> None:
     assert [example.original_description for example in pharmacy] == ["FARMACIA ZETA"]
     assert len(shop) == 5
     assert {normalize_merchant_key(example.original_description) for example in shop} == {
-        "negozioab bergamo"
+        "pos negozioab bergamo"
     }
     assert len({example.assigned_category for example in shop}) == 5
 
@@ -677,7 +788,8 @@ def test_category_counts_across_tabs_ignoring_fallback() -> None:
     ]
     index = HistoryIndex(rows, settings=_settings())
 
-    assert index.category_counts(_tx("POS AMAZON")) == Counter({"Casa": 2, "Regali": 1})
+    assert index.category_counts(_tx("AMAZON")) == Counter({"Casa": 2, "Regali": 1})
+    assert index.category_counts(_tx("POS AMAZON")) == Counter()
     assert index.category_counts(_tx("SCONOSCIUTO")) == Counter()
 
 

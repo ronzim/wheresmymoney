@@ -4,10 +4,15 @@ Importa gli estratti conto caricati nella cartella Google Drive di inbox senza f
 domande: ``check`` verifica configurazione e accessi, ``plan`` prepara un piano
 JSON (nessuna scrittura), ``review`` / ``set-category`` servono alla revisione
 delle categorie, ``apply`` scrive il piano sul foglio e sposta i file su Drive,
-``run`` fa ``plan`` + ``apply`` in un colpo solo (per gli scheduler).
+``run`` fa ``plan`` + ``apply`` in un colpo solo (per gli scheduler) e salva il
+suo piano in un file diverso da quello di ``plan``.
 
-Exit code: 0 ok, 1 errore di configurazione/accesso, 2 alcuni file in errore
-(restano nell'inbox), 130 interrotto.
+``run``, ``apply``, ``plan`` e ``set-category`` prendono un lock esclusivo
+(``.wheresmymoney/auto-import.lock``): un import pianificato e la skill non possono
+scrivere sul foglio o sul piano nello stesso momento.
+
+Exit code: 0 ok, 1 errore di configurazione/accesso (o un altro import in corso),
+2 alcuni file in errore o non spostati (restano nell'inbox), 130 interrotto.
 """
 
 from __future__ import annotations
@@ -17,10 +22,14 @@ import contextlib
 import gc
 import json
 import logging
+import os
+import socket
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+import uuid
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,12 +38,16 @@ from google.auth.exceptions import GoogleAuthError
 
 from wheresmymoney.auto_import import (
     DEFAULT_PLAN_PATH,
+    DEFAULT_RUN_PLAN_PATH,
+    SHEET_PERMISSION_HINT,
     AutoImportError,
     ImportPlan,
     apply_import_plan,
     build_import_plan,
     display_file_name,
     format_review_table,
+    ignored_drive_items,
+    is_sheet_permission_error,
     iter_planned_transactions,
     load_plan,
     plan_summary_dict,
@@ -84,6 +97,16 @@ KNOWN_ERRORS: tuple[type[BaseException], ...] = (
     OSError,  # include FileNotFoundError e gli errori di rete di requests
 )
 _NOISY_LOGGERS = ("httpx", "httpcore", "urllib3", "google", "google_genai", "gspread")
+
+# Lock condiviso da tutti i comandi che scrivono (foglio, Drive o piano). Relativo alla
+# cartella corrente, come i piani: la skill e lo scheduler partono dalla root del repo.
+DEFAULT_LOCK_PATH = ".wheresmymoney/auto-import.lock"
+# Un lock piu' vecchio di cosi' e' di un processo morto senza ripulire: viene sostituito.
+LOCK_STALE_AFTER_SECONDS = 2 * 60 * 60
+
+
+class AutoImportLockedError(AutoImportError):
+    """Un altro import automatico tiene il lock."""
 
 
 @dataclass(frozen=True)
@@ -158,7 +181,9 @@ def run_check(
     """Verifica preliminare: stampa una riga ``OK`` / ``ERRORE`` / ``ATTENZIONE`` per
     ogni controllo e restituisce 0 se non ci sono errori, altrimenti 1.
 
-    Nessuna chiamata a Gemini; Drive e Sheets vengono letti ma non modificati.
+    Nessuna chiamata a Gemini; Sheets viene solo letto. Su Drive l'unica scrittura
+    possibile e' la creazione delle cartelle di servizio (``Importati`` /
+    ``Non_importati``) se mancano: se Drive non lo permette il check lo segnala.
     """
     errors = 0
 
@@ -225,6 +250,7 @@ def run_check(
             drive_factory=drive_factory,
             ok=ok,
             error=error,
+            warning=warning,
             output_func=output_func,
         )
     else:
@@ -291,34 +317,71 @@ def _check_drive(
     drive_factory: Callable[..., DriveInbox],
     ok: Callable[[str], None],
     error: Callable[[str], None],
+    warning: Callable[[str], None],
     output_func: Callable[[str], None],
 ) -> None:
-    """Controlla cartella, permessi e file in attesa su Drive (errori riportati con ``error``)."""
+    """Controlla cartella, permessi, cartelle di servizio e file in attesa su Drive.
+
+    Gli errori sono riportati con ``error``; le voci della cartella che l'import non
+    legge (scorciatoie, cartelle di secondo livello) con ``warning``.
+    """
+    processed = auto_config.processed_folder_name
+    rejected = auto_config.rejected_folder_name
+    drive_errors = (DriveInboxError, GoogleAuthError, OSError)
     try:
         drive = drive_factory(
             service_account_json,
             auto_config.drive_inbox_folder_id,
-            processed_folder_name=auto_config.processed_folder_name,
-            rejected_folder_name=auto_config.rejected_folder_name,
+            processed_folder_name=processed,
+            rejected_folder_name=rejected,
         )
         check_access = getattr(drive, "check_access", None)
-        if callable(check_access):
-            folder = check_access()
-            account = folder.service_account_email or "service account"
-            ok(f"cartella Google Drive '{folder.name}' accessibile da {account}")
-            if not folder.can_add_children:
-                error(
-                    f"{account} puo' solo leggere la cartella '{folder.name}': condividila come "
-                    f"Editor, serve per spostare i file in '{auto_config.processed_folder_name}' "
-                    f"e '{auto_config.rejected_folder_name}'"
-                )
+        folder = check_access() if callable(check_access) else None
+    except drive_errors as exc:
+        error(f"Google Drive: {describe_error(exc)}")
+        return
+
+    if folder is not None:
+        account = folder.service_account_email or "service account"
+        ok(f"cartella Google Drive '{folder.name}' accessibile da {account}")
+        if getattr(folder, "in_shared_drive", False):
+            role_hint = (
+                "nel Drive condiviso dagli il ruolo 'Gestore contenuti' (Content manager): "
+                "con 'Collaboratore' (Contributor) i file non si possono spostare"
+            )
+        else:
+            role_hint = "condividila come Editor"
+        if not folder.can_add_children:
+            error(
+                f"{account} puo' solo leggere la cartella '{folder.name}': {role_hint}, serve "
+                f"per spostare i file in '{processed}' e '{rejected}'"
+            )
+        elif not getattr(folder, "can_move_children", True):
+            error(
+                f"{account} puo' aggiungere file nella cartella '{folder.name}' ma non "
+                f"spostarli in '{processed}' e '{rejected}': {role_hint}"
+            )
+
+    ensure_service_folders = getattr(drive, "ensure_service_folders", None)
+    if callable(ensure_service_folders):
+        try:
+            service_folders = ensure_service_folders()
+        except drive_errors as exc:
+            error(f"cartelle di servizio su Drive: {describe_error(exc)}")
+        else:
+            names = " e ".join(f"'{name}'" for name in service_folders) or f"'{processed}'"
+            ok(f"cartelle di servizio presenti nella cartella Drive: {names}")
+
+    try:
         files = drive.list_statement_files()
-    except (DriveInboxError, GoogleAuthError, OSError) as exc:
+    except drive_errors as exc:
         error(f"Google Drive: {describe_error(exc)}")
         return
     ok(f"file in attesa nella cartella Drive: {len(files)}")
     for drive_file in files:
         output_func(f"           - {display_file_name(drive_file)}")
+    for path, reason in ignored_drive_items(drive):
+        warning(f"ignorato nella cartella Drive (non verra' importato): {path}: {reason}")
 
 
 # ----------------------------------------------------------------------- CLI
@@ -333,8 +396,9 @@ def build_parser() -> argparse.ArgumentParser:
             "categorie e appende su Google Sheets."
         ),
         epilog=(
-            "Exit code: 0 ok, 1 errore di configurazione o di accesso, 2 alcuni file in "
-            "errore (restano nella cartella Drive)."
+            "Exit code: 0 ok, 1 errore di configurazione o di accesso (o un altro import "
+            "automatico in corso), 2 alcuni file in errore o non spostati (restano nella "
+            "cartella Drive)."
         ),
     )
     _add_global_options(parser, suppress_defaults=False)
@@ -349,8 +413,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="verifica configurazione, accesso a Drive e Sheets, chiave Gemini",
         description=(
             "Verifica .env, configurazioni, accesso alla cartella Drive (nome, e-mail del "
-            "service account, file in attesa), categorie e regole del foglio e presenza "
-            "della chiave Gemini (senza chiamarla). Exit 0 se tutto ok, altrimenti 1."
+            "service account, permesso di spostare i file, cartelle di servizio, file in "
+            "attesa e voci ignorate), categorie e regole del foglio e presenza della chiave "
+            "Gemini (senza chiamarla). Exit 0 se tutto ok, altrimenti 1."
         ),
     )
     check.set_defaults(handler=_command_check)
@@ -407,8 +472,10 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[global_options],
         help="scrive il piano sul foglio e sposta i file su Drive",
         description=(
-            "Appende i movimenti del piano (ricontrollando i duplicati sul foglio) e sposta "
-            "i file in Importati / Non_importati. Exit 2 se alcuni file restano in errore."
+            "Verifica che i file su Drive siano ancora quelli del piano, appende i movimenti "
+            "(ricontrollando i duplicati sul foglio) e sposta i file in Importati / "
+            "Non_importati. Exit 2 se alcuni file restano in errore o non vengono spostati "
+            "(per un file cambiato dopo il piano: rifai 'plan')."
         ),
     )
     _add_plan_option(apply)
@@ -421,11 +488,13 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[global_options],
         help="plan + apply in un colpo solo, senza revisione (per scheduler)",
         description=(
-            "Prepara il piano, lo salva e lo applica subito senza revisione delle categorie. "
-            "Exit 2 se alcuni file restano in errore."
+            "Prepara il piano, lo salva (default: "
+            f"{DEFAULT_RUN_PLAN_PATH}, separato da quello di 'plan') e lo applica subito "
+            "senza revisione delle categorie. Exit 2 se alcuni file restano in errore o non "
+            "vengono spostati."
         ),
     )
-    _add_out_option(run)
+    _add_out_option(run, default=DEFAULT_RUN_PLAN_PATH)
     _add_dry_run_option(run)
     _add_llm_options(run)
     _add_json_option(run, "stampa riepilogo ed esito in JSON")
@@ -493,6 +562,8 @@ def describe_error(exc: BaseException) -> str:
         )
     if isinstance(exc, gspread.exceptions.WorksheetNotFound):
         return f"tab non trovato nel foglio: {text or type(exc).__name__}"
+    if not text and is_sheet_permission_error(exc):
+        return SHEET_PERMISSION_HINT
     return text or type(exc).__name__
 
 
@@ -502,9 +573,10 @@ def _command_check(args: argparse.Namespace) -> int:
 
 def _command_plan(args: argparse.Namespace) -> int:
     output = _progress_output(args.json)
-    context = load_context(args.env_file, args.config)
-    plan = _build_plan(context, args, output)
-    plan_path = save_plan(plan, args.out)
+    with auto_import_lock("plan"):
+        context = load_context(args.env_file, args.config)
+        plan = _build_plan(context, args, output)
+        plan_path = save_plan(plan, args.out)
     if args.json:
         _print_json({"plan_path": str(plan_path), **plan_summary_dict(plan)})
         return EXIT_OK
@@ -524,9 +596,10 @@ def _command_review(args: argparse.Namespace) -> int:
 
 def _command_set_category(args: argparse.Namespace) -> int:
     assignments = parse_assignments(args.assignments)
-    plan = load_plan(args.plan)
-    updated = set_categories(plan, assignments)
-    save_plan(updated, args.plan)
+    with auto_import_lock("set-category"):
+        plan = load_plan(args.plan)
+        updated = set_categories(plan, assignments)
+        save_plan(updated, args.plan)
     categories = {
         planned.id: planned.transaction.assigned_category
         for _, planned in iter_planned_transactions(updated)
@@ -538,17 +611,18 @@ def _command_set_category(args: argparse.Namespace) -> int:
 
 
 def _command_apply(args: argparse.Namespace) -> int:
-    plan = load_plan(args.plan)
-    context = load_context(args.env_file, args.config, include_history=False)
-    report = apply_import_plan(
-        plan,
-        runtime_config=context.runtime_config,
-        target_config=context.target_config,
-        drive=context.drive,
-        category_catalog=context.category_catalog,
-        dry_run=args.dry_run,
-        output_func=_progress_output(args.json),
-    )
+    with auto_import_lock("apply"):
+        plan = load_plan(args.plan)
+        context = load_context(args.env_file, args.config, include_history=False)
+        report = apply_import_plan(
+            plan,
+            runtime_config=context.runtime_config,
+            target_config=context.target_config,
+            drive=context.drive,
+            category_catalog=context.category_catalog,
+            dry_run=args.dry_run,
+            output_func=_progress_output(args.json),
+        )
     if args.json:
         _print_json(report.to_dict())
     else:
@@ -558,21 +632,22 @@ def _command_apply(args: argparse.Namespace) -> int:
 
 def _command_run(args: argparse.Namespace) -> int:
     output = _progress_output(args.json)
-    context = load_context(args.env_file, args.config)
-    plan = _build_plan(context, args, output)
-    plan_path = save_plan(plan, args.out)
-    if not args.json:
-        print(summarize_plan(plan))
-        print(f"Piano salvato in {plan_path}")
-    report = apply_import_plan(
-        plan,
-        runtime_config=context.runtime_config,
-        target_config=context.target_config,
-        drive=context.drive,
-        category_catalog=context.category_catalog,
-        dry_run=args.dry_run,
-        output_func=output,
-    )
+    with auto_import_lock("run"):
+        context = load_context(args.env_file, args.config)
+        plan = _build_plan(context, args, output)
+        plan_path = save_plan(plan, args.out)
+        if not args.json:
+            print(summarize_plan(plan))
+            print(f"Piano salvato in {plan_path}")
+        report = apply_import_plan(
+            plan,
+            runtime_config=context.runtime_config,
+            target_config=context.target_config,
+            drive=context.drive,
+            category_catalog=context.category_catalog,
+            dry_run=args.dry_run,
+            output_func=output,
+        )
     if args.json:
         _print_json(
             {
@@ -584,6 +659,126 @@ def _command_run(args: argparse.Namespace) -> int:
     else:
         print(summarize_report(report))
     return EXIT_FILES_WITH_ERRORS if report.has_errors else EXIT_OK
+
+
+# ----------------------------------------------------------------------- lock
+
+
+@contextlib.contextmanager
+def auto_import_lock(command: str, path: str | Path | None = None) -> Iterator[Path]:
+    """Lock esclusivo tra processi (``os.open`` con ``O_CREAT | O_EXCL``, va anche su
+    Windows) per tutta la durata del blocco ``with``.
+
+    Se il lock e' gia' preso solleva ``AutoImportLockedError`` (exit 1), senza toccare
+    foglio, Drive o piano. Un lock piu' vecchio di ``LOCK_STALE_AFTER_SECONDS`` (o, su
+    Linux/macOS, di un processo che non esiste piu' su questa macchina) e' considerato
+    abbandonato e viene sostituito. All'uscita il file viene cancellato solo se e'
+    ancora il nostro.
+    """
+    lock_path = Path(path if path is not None else DEFAULT_LOCK_PATH)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    payload = {
+        "command": command,
+        "pid": os.getpid(),
+        "host": socket.gethostname(),
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "token": token,
+    }
+    _create_lock_file(lock_path, payload)
+    try:
+        yield lock_path
+    finally:
+        if _read_lock(lock_path).get("token") == token:
+            with contextlib.suppress(OSError):
+                os.remove(lock_path)
+
+
+def _create_lock_file(lock_path: Path, payload: dict[str, Any]) -> None:
+    for _attempt in range(2):
+        try:
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            holder = _read_lock(lock_path)
+            if not _lock_is_stale(lock_path, holder):
+                raise AutoImportLockedError(_lock_busy_message(lock_path, holder)) from None
+            LOGGER.warning(
+                "Replacing stale auto-import lock",
+                extra={"lock_path": str(lock_path), "holder": holder},
+            )
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(lock_path)
+            continue
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        return
+    raise AutoImportLockedError(_lock_busy_message(lock_path, _read_lock(lock_path)))
+
+
+def _read_lock(lock_path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _lock_is_stale(lock_path: Path, holder: dict[str, Any]) -> bool:
+    created_at: datetime | None = None
+    raw_created = holder.get("created_at")
+    if isinstance(raw_created, str):
+        with contextlib.suppress(ValueError):
+            created_at = datetime.fromisoformat(raw_created)
+    if created_at is None or created_at.tzinfo is None:
+        # Lock illeggibile (es. processo morto mentre lo scriveva): conta l'eta' del file.
+        try:
+            created_at = datetime.fromtimestamp(lock_path.stat().st_mtime).astimezone()
+        except FileNotFoundError:
+            return True  # rilasciato nel frattempo: si riprova a crearlo
+        except OSError:
+            return False
+    age = (datetime.now().astimezone() - created_at).total_seconds()
+    if age > LOCK_STALE_AFTER_SECONDS:
+        return True
+    return _lock_holder_is_gone(holder)
+
+
+def _lock_holder_is_gone(holder: dict[str, Any]) -> bool:
+    """Vero solo se il processo del lock sicuramente non esiste piu' (Linux/macOS)."""
+    pid = holder.get("pid")
+    if (
+        os.name != "posix"  # su Windows os.kill(pid, 0) non e' un controllo innocuo
+        or holder.get("host") != socket.gethostname()
+        or not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+        or pid == os.getpid()
+    ):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _lock_busy_message(lock_path: Path, holder: dict[str, Any]) -> str:
+    details = []
+    if holder.get("command"):
+        details.append(f"comando '{holder['command']}'")
+    if holder.get("pid"):
+        details.append(f"PID {holder['pid']}")
+    if holder.get("created_at"):
+        details.append(f"dal {holder['created_at']}")
+    detail = f": {', '.join(details)}" if details else ""
+    hours = LOCK_STALE_AFTER_SECONDS // 3600
+    return (
+        f"un altro import automatico e' in corso (lock {lock_path}{detail}). Riprova quando "
+        "ha finito; se sei sicuro che non ci sia nessun import in corso cancella il file "
+        f"di lock (dopo {hours} ore viene comunque ignorato)"
+    )
 
 
 def _build_plan(
@@ -648,11 +843,15 @@ def _add_global_options(parser: argparse.ArgumentParser, *, suppress_defaults: b
     )
 
 
-def _add_out_option(parser: argparse.ArgumentParser) -> None:
+def _add_out_option(
+    parser: argparse.ArgumentParser,
+    *,
+    default: str = DEFAULT_PLAN_PATH,
+) -> None:
     parser.add_argument(
         "--out",
-        default=DEFAULT_PLAN_PATH,
-        help=f"dove salvare il piano (default: {DEFAULT_PLAN_PATH})",
+        default=default,
+        help=f"dove salvare il piano (default: {default})",
     )
 
 

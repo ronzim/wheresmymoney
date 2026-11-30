@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -18,6 +19,8 @@ from wheresmymoney.target_config import TargetSheetConfig
 
 DEDUPE_COLUMNS = ("Data Valuta", "Importo", "Descrizione")
 
+DedupeSignature = tuple[str, str, str]
+
 
 class SheetWriterError(ValueError):
     pass
@@ -30,6 +33,10 @@ class AppendResult:
     row_count: int
     updated_range: str
     skipped_existing_count: int = 0
+    # Righe che il piano dava per gia' presenti (``expected_existing``) ma che
+    # sul foglio non ci sono: un file precedente non e' stato scritto o qualcuno
+    # ha cancellato righe dopo il piano.
+    missing_expected_count: int = 0
 
 
 class WorksheetLike(Protocol):
@@ -55,6 +62,7 @@ def append_transactions_to_sheet(
     target_config: TargetSheetConfig,
     *,
     skip_existing: bool = False,
+    expected_existing: Mapping[DedupeSignature, int] | None = None,
 ) -> AppendResult:
     """Accoda i movimenti in fondo al blocco dati del tab, ordinati per data.
 
@@ -63,9 +71,26 @@ def append_transactions_to_sheet(
     scarta ogni movimento gia' presente in qualunque punto del tab, confrontando
     data valuta, importo e descrizione come multiinsieme: due movimenti identici
     nel file e uno sul foglio producono una sola riga nuova.
+
+    ``expected_existing`` (solo con ``skip_existing=True``) dice, per firma di
+    deduplica, quante righe il chiamante ha gia' dato per presenti e quindi
+    tolto da ``transactions`` (per esempio il piano dell'import automatico:
+    righe gia' sul foglio piu' quelle dei file precedenti dello stesso giro).
+    Quelle righe del foglio sono gia' state "usate" e non devono scartare una
+    seconda volta i movimenti passati: per ogni firma scartano un movimento solo
+    le righe in piu' rispetto all'atteso, ``max(0, foglio - atteso)``. Cosi'
+    un file con due movimenti identici e uno gia' sul foglio scrive davvero il
+    secondo. Le righe attese ma assenti dal foglio sono contate in
+    ``AppendResult.missing_expected_count``: i movimenti vengono scritti lo
+    stesso, ma il chiamante deve sapere che il piano non corrisponde piu' al
+    foglio.
     """
     if not transactions:
         raise SheetWriterError("No transactions to append")
+    if expected_existing is not None and not skip_existing:
+        raise SheetWriterError(
+            "expected_existing si puo' usare solo con skip_existing=True"
+        )
 
     target_config.ensure_writable_tab(worksheet.title)
     sheet_values = worksheet.get_all_values()
@@ -79,6 +104,7 @@ def append_transactions_to_sheet(
         write_mode,
     )
     ordered_transactions = _sort_transactions_for_append(transactions)
+    missing_expected_count = 0
     if skip_existing:
         existing_signatures = existing_transaction_signatures(
             sheet_values,
@@ -86,6 +112,13 @@ def append_transactions_to_sheet(
             write_mode,
             next_row,
         )
+        if expected_existing is not None:
+            expected_signatures = _expected_signature_counts(expected_existing)
+            # Counter "-" tiene solo i conteggi positivi: max(0, a - b).
+            missing_expected_count = sum(
+                (expected_signatures - existing_signatures).values()
+            )
+            existing_signatures = existing_signatures - expected_signatures
         pending_transactions = _drop_existing_transactions(
             ordered_transactions,
             existing_signatures,
@@ -110,6 +143,7 @@ def append_transactions_to_sheet(
             row_count=0,
             updated_range="",
             skipped_existing_count=skipped_existing_count,
+            missing_expected_count=missing_expected_count,
         )
 
     payload = build_append_rows(
@@ -139,6 +173,7 @@ def append_transactions_to_sheet(
         row_count=len(payload),
         updated_range=updated_range,
         skipped_existing_count=skipped_existing_count,
+        missing_expected_count=missing_expected_count,
     )
 
 
@@ -149,6 +184,7 @@ def append_transactions_via_gspread(
     transactions: list[Transaction] | tuple[Transaction, ...],
     *,
     skip_existing: bool = False,
+    expected_existing: Mapping[DedupeSignature, int] | None = None,
 ) -> AppendResult:
     if runtime_config.google_service_account_json is None:
         raise RuntimeConfigError(
@@ -166,6 +202,7 @@ def append_transactions_via_gspread(
         transactions,
         target_config,
         skip_existing=skip_existing,
+        expected_existing=expected_existing,
     )
 
 
@@ -343,6 +380,22 @@ def _sort_transactions_for_append(
             transaction.transaction_date,
         ),
     )
+
+
+def _expected_signature_counts(
+    expected_existing: Mapping[DedupeSignature, int],
+) -> Counter[DedupeSignature]:
+    counts: Counter[DedupeSignature] = Counter()
+    for signature, count in expected_existing.items():
+        key = tuple(signature)
+        if len(key) != len(DEDUPE_COLUMNS):
+            raise SheetWriterError(
+                "expected_existing: firma di deduplica non valida "
+                f"{signature!r} (attese data, importo e descrizione)"
+            )
+        if count > 0:
+            counts[key] += int(count)
+    return counts
 
 
 def _drop_existing_transactions(

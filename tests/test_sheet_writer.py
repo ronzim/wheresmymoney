@@ -8,6 +8,7 @@ import pytest
 
 from wheresmymoney import sheet_writer
 from wheresmymoney.models import Transaction
+from wheresmymoney.normalization import transaction_dedupe_signature
 from wheresmymoney.runtime_config import RuntimeConfig
 from wheresmymoney.sheet_writer import (
     SheetWriterError,
@@ -757,3 +758,255 @@ def test_append_via_gspread_forwards_skip_existing(monkeypatch) -> None:
     assert result.row_count == 0
     assert result.skipped_existing_count == 1
     assert worksheet.last_update_values is None
+
+
+@dataclass
+class PersistingWorksheet(FakeWorksheet):
+    """Worksheet finto che riscrive davvero le righe aggiornate nei valori."""
+
+    def update(
+        self,
+        range_name: str,
+        values: list[list[str]],
+        **kwargs: object,
+    ) -> object:
+        start_row = int(range_name.split(":")[0].lstrip("ABCDEF"))
+        for offset, row in enumerate(values):
+            row_index = start_row - 1 + offset
+            while len(self.values) <= row_index:
+                self.values.append([])
+            self.values[row_index] = list(row)
+        return super().update(range_name, values, **kwargs)
+
+
+def _data_rows(worksheet: FakeWorksheet) -> list[list[str]]:
+    return [row for row in worksheet.values[15:] if any(row)]
+
+
+def _signatures(*transactions: Transaction) -> Counter:
+    return Counter(transaction_dedupe_signature(tx) for tx in transactions)
+
+
+def test_expected_existing_writes_the_repeated_movement_the_plan_kept() -> None:
+    # C0/C15: il foglio ha un caffe', il file due identici. Il piano ha gia'
+    # tolto quello presente e passa solo il secondo: non va scartato di nuovo.
+    worksheet = FakeWorksheet(
+        title="Comune_bpm",
+        values=_sheet(
+            MONTH_HEADER,
+            ["11", "03/11/2026", "-1,20", "EUR", "Bar", "BAR CENTRALE DALMINE"],
+        ),
+    )
+    coffee = _tx("03/11/2026", "-1,20", "BAR CENTRALE DALMINE", category="Bar")
+
+    result = append_transactions_to_sheet(
+        worksheet,
+        [coffee],
+        _config(),
+        skip_existing=True,
+        expected_existing=_signatures(coffee),
+    )
+
+    assert result.row_count == 1
+    assert result.skipped_existing_count == 0
+    assert result.missing_expected_count == 0
+    assert worksheet.last_update_values == [
+        ["=MONTH(B17)", "03/11/2026", "-1,20", "EUR", "Bar", "BAR CENTRALE DALMINE"],
+    ]
+
+
+def test_expected_existing_still_drops_rows_beyond_the_expected_ones() -> None:
+    # Riapplicare lo stesso piano dopo una scrittura riuscita (o righe
+    # aggiunte da altri dopo il piano) non deve duplicare il movimento.
+    worksheet = FakeWorksheet(
+        title="Comune_bpm",
+        values=_sheet(
+            MONTH_HEADER,
+            ["11", "03/11/2026", "-1,20", "EUR", "Bar", "BAR CENTRALE DALMINE"],
+            ["11", "03/11/2026", "-1,20 €", "EUR", "Bar", "bar centrale  dalmine"],
+        ),
+    )
+    coffee = _tx("03/11/2026", "-1,20", "BAR CENTRALE DALMINE", category="Bar")
+    other = _tx("04/11/2026", "-3,00", "EDICOLA")
+
+    result = append_transactions_to_sheet(
+        worksheet,
+        [coffee, other],
+        _config(),
+        skip_existing=True,
+        expected_existing=_signatures(coffee),
+    )
+
+    assert result.row_count == 1
+    assert result.skipped_existing_count == 1
+    assert result.missing_expected_count == 0
+    assert worksheet.last_update_values == [
+        ["=MONTH(B18)", "04/11/2026", "-3,00", "EUR", "Regali", "EDICOLA"],
+    ]
+
+
+def test_expected_existing_keeps_both_copies_across_files_of_one_run() -> None:
+    # C0: due file dello stesso tab nello stesso giro, f1=[x] e f2=[x, x, y],
+    # foglio vuoto. Il piano di f2 conta una x come gia' presente (quella di
+    # f1) e passa [x, y]: alla fine il foglio deve avere x, x, y.
+    worksheet = PersistingWorksheet(title="Comune_bpm", values=_sheet(MONTH_HEADER))
+    fee = _tx("31/10/2026", "-1,00", "COMMISSIONI BONIFICO", category="Banca")
+    other = _tx("01/11/2026", "-5,00", "PEDAGGIO", category="Auto")
+
+    first = append_transactions_to_sheet(
+        worksheet,
+        [fee],
+        _config(),
+        skip_existing=True,
+        expected_existing=Counter(),
+    )
+    second = append_transactions_to_sheet(
+        worksheet,
+        [fee, other],
+        _config(),
+        skip_existing=True,
+        expected_existing=_signatures(fee),
+    )
+
+    assert (first.row_count, first.skipped_existing_count) == (1, 0)
+    assert (second.row_count, second.skipped_existing_count) == (2, 0)
+    assert second.missing_expected_count == 0
+    assert _data_rows(worksheet) == [
+        ["=MONTH(B16)", "31/10/2026", "-1,00", "EUR", "Banca", "COMMISSIONI BONIFICO"],
+        ["=MONTH(B17)", "31/10/2026", "-1,00", "EUR", "Banca", "COMMISSIONI BONIFICO"],
+        ["=MONTH(B18)", "01/11/2026", "-5,00", "EUR", "Auto", "PEDAGGIO"],
+    ]
+
+    # Rifare lo stesso giro (piano ricalcolato: foglio 2x, file 2x) non scrive.
+    rerun = append_transactions_to_sheet(
+        worksheet,
+        [fee, fee, other],
+        _config(),
+        skip_existing=True,
+        expected_existing=Counter(),
+    )
+    assert rerun.row_count == 0
+    assert rerun.skipped_existing_count == 3
+
+
+def test_expected_existing_reports_rows_the_plan_assumed_but_are_missing() -> None:
+    # Il file precedente dello stesso giro non e' stato scritto: il piano dava
+    # per presente una x che sul foglio non c'e'. Il movimento pianificato
+    # viene scritto, ma il chiamante lo deve sapere.
+    worksheet = FakeWorksheet(
+        title="Comune_bpm",
+        values=_sheet(
+            MONTH_HEADER,
+            ["10", "30/10/2026", "-9,00", "EUR", "Spesa", "CONAD"],
+        ),
+    )
+    fee = _tx("31/10/2026", "-1,00", "COMMISSIONI BONIFICO", category="Banca")
+    conad = _tx("30/10/2026", "-9,00", "CONAD", category="Spesa")
+
+    result = append_transactions_to_sheet(
+        worksheet,
+        [fee],
+        _config(),
+        skip_existing=True,
+        expected_existing=_signatures(fee, fee, conad),
+    )
+
+    assert result.row_count == 1
+    assert result.skipped_existing_count == 0
+    assert result.missing_expected_count == 2
+
+
+def test_expected_existing_reports_missing_rows_even_when_nothing_is_written() -> None:
+    worksheet = FakeWorksheet(
+        title="Comune_bpm",
+        values=_sheet(
+            MONTH_HEADER,
+            ["2", "01/02/2026", "-10,00", "EUR", "Regali", "movimento 1"],
+        ),
+    )
+    present = _tx("01/02/2026", "-10,00", "movimento 1")
+    gone = _tx("02/02/2026", "-20,00", "movimento cancellato")
+
+    result = append_transactions_to_sheet(
+        worksheet,
+        [present],
+        _config(),
+        skip_existing=True,
+        expected_existing=_signatures(gone),
+    )
+
+    assert result.row_count == 0
+    assert result.skipped_existing_count == 1
+    assert result.missing_expected_count == 1
+    assert worksheet.last_update_values is None
+
+
+def test_expected_existing_requires_skip_existing() -> None:
+    worksheet = FakeWorksheet(title="Comune_bpm", values=_sheet(MONTH_HEADER))
+    movement = _tx("01/02/2026", "-10,00", "movimento 1")
+
+    with pytest.raises(SheetWriterError, match="skip_existing"):
+        append_transactions_to_sheet(
+            worksheet,
+            [movement],
+            _config(),
+            expected_existing=_signatures(movement),
+        )
+    assert worksheet.last_update_values is None
+
+
+def test_expected_existing_rejects_malformed_signatures() -> None:
+    worksheet = FakeWorksheet(title="Comune_bpm", values=_sheet(MONTH_HEADER))
+
+    with pytest.raises(SheetWriterError, match="firma di deduplica"):
+        append_transactions_to_sheet(
+            worksheet,
+            [_tx("01/02/2026", "-10,00", "movimento 1")],
+            _config(),
+            skip_existing=True,
+            expected_existing={("2026-02-01", "-10.00"): 1},
+        )
+    assert worksheet.last_update_values is None
+
+
+def test_append_via_gspread_forwards_expected_existing(monkeypatch) -> None:
+    worksheet = FakeWorksheet(
+        title="Comune_bpm",
+        values=_sheet(
+            MONTH_HEADER,
+            ["2", "01/02/2026", "-10,00", "EUR", "Regali", "movimento 1"],
+        ),
+    )
+    movement = _tx("01/02/2026", "-10,00", "movimento 1")
+
+    class FakeSpreadsheetHandle:
+        def worksheet(self, title: str) -> FakeWorksheet:
+            return worksheet
+
+    class FakeClient:
+        def open_by_key(self, key: str) -> FakeSpreadsheetHandle:
+            return FakeSpreadsheetHandle()
+
+    monkeypatch.setattr(
+        sheet_writer.gspread,
+        "service_account",
+        lambda *, filename: FakeClient(),
+    )
+    runtime = RuntimeConfig(
+        google_service_account_json=Path("config/service-account-google.json"),
+        gemini_api_key=None,
+        target_sheet_config_path=Path("config/target_sheet.json"),
+    )
+
+    result = append_transactions_via_gspread(
+        runtime,
+        _config(),
+        "Comune_bpm",
+        [movement],
+        skip_existing=True,
+        expected_existing=_signatures(movement),
+    )
+
+    assert result.row_count == 1
+    assert result.skipped_existing_count == 0
+    assert result.missing_expected_count == 0

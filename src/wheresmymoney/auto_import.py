@@ -7,8 +7,11 @@ dentro la skill, o una persona) possa stare in mezzo senza domande interattive:
    scarta i movimenti gia' presenti nel foglio (anche tra file dello stesso giro)
    e propone le categorie con regole deterministiche -> storico del foglio ->
    Gemini. Non scrive nulla: il risultato e' un ``ImportPlan`` salvabile in JSON.
-2. ``apply_import_plan`` appende i movimenti del piano ricontrollando i duplicati
-   sul foglio e sposta i file su Drive in ``Importati`` / ``Non_importati``.
+2. ``apply_import_plan`` verifica che ogni file su Drive sia ancora quello del
+   piano, appende i movimenti ricontrollando i duplicati sul foglio (una sola
+   volta: le righe che il piano ha gia' dato per presenti non scartano di nuovo
+   gli altri movimenti) e sposta i file su Drive in ``Importati`` /
+   ``Non_importati``.
 
 Tra le due fasi ``set_categories`` corregge le categorie direttamente nel piano.
 Gli errori sono isolati per file: un file illeggibile o un errore di rete non
@@ -39,7 +42,7 @@ from wheresmymoney.auto_import_config import AutoImportConfig
 from wheresmymoney.bank_detection import (
     BankDetectionError,
     detect_bank_tab,
-    extract_statement_text,
+    extract_statement_cells,
 )
 from wheresmymoney.categories import CategoryCatalog
 from wheresmymoney.cli_import import _categorize_with_retry
@@ -48,6 +51,7 @@ from wheresmymoney.drive_inbox import (
     GOOGLE_APPS_MIME_PREFIX,
     GOOGLE_SHEET_MIME,
     DriveFile,
+    DriveFileState,
     DriveInbox,
     DriveInboxError,
 )
@@ -66,10 +70,12 @@ from wheresmymoney.llm_categorizer import (
     categorize_transactions_with_llm,
 )
 from wheresmymoney.models import Transaction, TransactionError
+from wheresmymoney.normalization import transaction_dedupe_signature
 from wheresmymoney.parsers import ParsedStatement, ParserError, detect_parser, parse_statement
 from wheresmymoney.runtime_config import RuntimeConfig, RuntimeConfigError
 from wheresmymoney.sheet_writer import (
     AppendResult,
+    DedupeSignature,
     SheetWriterError,
     append_transactions_via_gspread,
 )
@@ -80,6 +86,8 @@ LOGGER = logging.getLogger(__name__)
 
 PLAN_VERSION = 1
 DEFAULT_PLAN_PATH = ".wheresmymoney/auto-import-plan.json"
+# ``run`` (pensato per gli scheduler) ha un suo piano: non sovrascrive mai quello della skill.
+DEFAULT_RUN_PLAN_PATH = ".wheresmymoney/auto-import-run-plan.json"
 
 RULE_SOURCE = "rule"
 HISTORY_SOURCE = "history"
@@ -128,6 +136,17 @@ APPEND_ERRORS: tuple[type[BaseException], ...] = (
 )
 _DRIVE_ERRORS: tuple[type[BaseException], ...] = (DriveInboxError, OSError)
 
+# gspread trasforma l'HTTP 403 di open_by_key in un ``PermissionError`` senza messaggio.
+SHEET_PERMISSION_HINT = (
+    "accesso negato al Google Sheet (HTTP 403): condividi il foglio come Editor con l'e-mail "
+    "del service account (campo client_email del JSON) e verifica che la Google Sheets API "
+    "sia abilitata nel progetto Google Cloud"
+)
+FAILED_EARLIER_FILE_MESSAGE = (
+    "file non spostato: un file precedente dello stesso conto non e' stato scritto e questo "
+    "file contava sui suoi movimenti; verra' ricontrollato al prossimo giro"
+)
+
 
 class AutoImportError(ValueError):
     pass
@@ -170,6 +189,12 @@ class PlannedFile:
     already_present_count: int = 0
     transactions: tuple[PlannedTransaction, ...] = ()
     error: str | None = None
+    # Firme di deduplica (data valuta, importo, descrizione normalizzata) dei movimenti
+    # che il piano ha dato per gia' presenti (righe del foglio o di file precedenti dello
+    # stesso giro), con le ripetizioni. ``apply`` le passa al writer come
+    # ``expected_existing``: quelle righe del foglio sono gia' state "usate" dal piano e
+    # non devono scartare una seconda volta i movimenti nuovi.
+    already_present_signatures: tuple[DedupeSignature, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -180,6 +205,9 @@ class ImportPlan:
     categories: tuple[str, ...]
     files: tuple[PlannedFile, ...]
     llm_used: bool
+    # Voci della cartella Drive non lette (scorciatoie, cartelle di secondo livello):
+    # ``(percorso, motivo)``, da segnalare all'utente.
+    ignored_items: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -191,6 +219,8 @@ class FileOutcome:
     skipped_existing_count: int = 0
     moved_to: str | None = None
     message: str | None = None
+    # Il file andava spostato su Drive ma lo spostamento e' fallito: resta nell'inbox.
+    move_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -199,7 +229,10 @@ class AutoImportReport:
 
     @property
     def has_errors(self) -> bool:
-        return any(outcome.status == OUTCOME_ERROR for outcome in self.outcomes)
+        """File in errore oppure file che non e' stato possibile spostare su Drive."""
+        return any(
+            outcome.status == OUTCOME_ERROR or outcome.move_failed for outcome in self.outcomes
+        )
 
     def to_dict(self) -> dict[str, Any]:
         statuses = Counter(outcome.status for outcome in self.outcomes)
@@ -212,6 +245,7 @@ class AutoImportReport:
                 "rejected": statuses[OUTCOME_REJECTED],
                 "error": statuses[OUTCOME_ERROR],
                 "dry_run": statuses[OUTCOME_DRY_RUN],
+                "move_failed": sum(outcome.move_failed for outcome in self.outcomes),
                 "appended_rows": sum(outcome.appended_count for outcome in self.outcomes),
                 "skipped_existing": sum(
                     outcome.skipped_existing_count for outcome in self.outcomes
@@ -235,6 +269,7 @@ class _PreparedFile:
     detection_reason: str
     parsed_count: int
     already_present_count: int
+    already_present_signatures: tuple[DedupeSignature, ...]
     new_transactions: tuple[Transaction, ...]
 
 
@@ -262,7 +297,7 @@ def build_import_plan(
     categorize_func: Callable[..., LLMCategorizationBatch] = categorize_transactions_with_llm,
     parse_statement_func: Callable[[str | Path, str], ParsedStatement] = parse_statement,
     detect_parser_func: Callable[[str | Path], str] = detect_parser,
-    extract_text_func: Callable[[Path], str] = extract_statement_text,
+    extract_cells_func: Callable[[Path], Sequence[str]] = extract_statement_cells,
     now: datetime | None = None,
     output_func: Callable[[str], None] = print,
 ) -> ImportPlan:
@@ -272,15 +307,21 @@ def build_import_plan(
 
     1. download (errore -> ``"error"``, il file resta nell'inbox);
     2. riconoscimento del formato e parsing (errore -> ``"rejected"``);
-    3. riconoscimento del conto con ``detect_bank_tab``, usando anche quanti
-       movimenti sono gia' presenti in ciascun tab (errore -> ``"rejected"``);
-    4. scarto dei movimenti gia' presenti nel tab (multiinsieme); i movimenti nuovi
-       entrano nello storico in memoria, cosi' due file sovrapposti dello stesso
-       giro non vengono pianificati due volte (nessun nuovo -> ``"nothing_new"``);
+    3. riconoscimento del conto con ``detect_bank_tab``: i ``content_markers`` sono
+       cercati cella per cella escludendo le descrizioni dei movimenti, e la
+       sovrapposizione con i movimenti gia' presenti in ciascun tab conta solo se
+       forte (errore o indizi contraddittori -> ``"rejected"``);
+    4. scarto dei movimenti gia' presenti nel tab (multiinsieme, firme salvate in
+       ``already_present_signatures``); i movimenti nuovi entrano nello storico in
+       memoria, cosi' due file sovrapposti dello stesso giro non vengono pianificati
+       due volte (nessun nuovo -> ``"nothing_new"``);
     5. categorie: regole deterministiche, poi storico concorde del foglio, poi
        Gemini (una sola chiamata, a blocchi, per tutti i file) con gli esempi
        storici simili; senza LLM la categoria resta ``FALLBACK_CATEGORY``
        (fonte ``"pending"``) per la revisione.
+
+    Le voci della cartella Drive non lette (``drive.ignored_items``: scorciatoie,
+    cartelle di secondo livello) vengono stampate e salvate in ``ignored_items``.
 
     L'elenco dei file su Drive e' l'unica operazione che, se fallisce, interrompe
     tutto (``DriveInboxError``).
@@ -288,8 +329,10 @@ def build_import_plan(
     created_at = (now or datetime.now().astimezone()).isoformat(timespec="seconds")
     llm_enabled = use_llm and bool(runtime_config.gemini_api_key)
     files = drive.list_statement_files()
+    ignored_items = ignored_drive_items(drive)
     if not files:
         output_func("Nessun file in attesa nella cartella Drive.")
+        _print_ignored_items(ignored_items, output_func)
         return ImportPlan(
             version=PLAN_VERSION,
             created_at=created_at,
@@ -297,9 +340,11 @@ def build_import_plan(
             categories=tuple(category_catalog.categories),
             files=(),
             llm_used=llm_enabled,
+            ignored_items=ignored_items,
         )
 
     output_func(f"File in attesa nella cartella Drive: {len(files)}")
+    _print_ignored_items(ignored_items, output_func)
     history_index = HistoryIndex(
         (row for rows in history_by_tab.values() for row in rows),
         settings=auto_config.history,
@@ -321,7 +366,7 @@ def build_import_plan(
             known_history=known_history,
             parse_statement_func=parse_statement_func,
             detect_parser_func=detect_parser_func,
-            extract_text_func=extract_text_func,
+            extract_cells_func=extract_cells_func,
         )
         if isinstance(entry, _PreparedFile):
             known_history.setdefault(entry.tab, []).extend(
@@ -364,10 +409,34 @@ def build_import_plan(
         categories=tuple(category_catalog.categories),
         files=tuple(planned_files),
         llm_used=llm_enabled,
+        ignored_items=ignored_items,
     )
     if prepared:
         output_func(_categorization_line(plan))
     return plan
+
+
+def ignored_drive_items(drive: object) -> tuple[tuple[str, str], ...]:
+    """``(percorso, motivo)`` delle voci che l'ultimo elenco Drive non ha letto.
+
+    Letto con ``getattr``: un ``DriveInbox`` senza ``ignored_items`` non ne ha.
+    """
+    items: list[tuple[str, str]] = []
+    for item in getattr(drive, "ignored_items", None) or ():
+        try:
+            path, reason = item
+        except (TypeError, ValueError):
+            continue
+        items.append((str(path), str(reason)))
+    return tuple(items)
+
+
+def _print_ignored_items(
+    ignored_items: Sequence[tuple[str, str]],
+    output_func: Callable[[str], None],
+) -> None:
+    for path, reason in ignored_items:
+        output_func(f"Ignorato su Drive: {path}: {reason}")
 
 
 def _prepare_file(
@@ -381,7 +450,7 @@ def _prepare_file(
     known_history: Mapping[str, Sequence[HistoricalTransaction]],
     parse_statement_func: Callable[[str | Path, str], ParsedStatement],
     detect_parser_func: Callable[[str | Path], str],
-    extract_text_func: Callable[[Path], str],
+    extract_cells_func: Callable[[Path], Sequence[str]],
 ) -> PlannedFile | _PreparedFile:
     mime_type = drive_file.mime_type or ""
     if mime_type.startswith(GOOGLE_APPS_MIME_PREFIX) and mime_type != GOOGLE_SHEET_MIME:
@@ -443,10 +512,14 @@ def _prepare_file(
         detection = detect_bank_tab(
             file_name=drive_file.name,
             parser_name=parser_name,
-            statement_text=extract_text_func(local_path),
             profiles=auto_config.banks,
             folder_hint=drive_file.folder_hint,
             overlap_counts=count_overlap_by_tab(transactions, known_history),
+            # I marcatori si cercano cella per cella e mai nelle descrizioni dei
+            # movimenti (un bonifico "A FAVORE DI <intestatario di un altro conto>").
+            statement_cells=extract_cells_func(local_path),
+            excluded_texts=[transaction.original_description for transaction in transactions],
+            transaction_count=len(transactions),
         )
         target_config.ensure_writable_tab(detection.tab)
     except (BankDetectionError, TargetSheetConfigError) as exc:
@@ -464,6 +537,9 @@ def _prepare_file(
         assigned,
         known_history.get(tab, ()),
     )
+    already_present_signatures = tuple(
+        transaction_dedupe_signature(transaction) for transaction in already_present
+    )
     if not new_transactions:
         return PlannedFile(
             file=drive_file,
@@ -473,6 +549,7 @@ def _prepare_file(
             detection_reason=detection.reason,
             parsed_count=len(assigned),
             already_present_count=len(already_present),
+            already_present_signatures=already_present_signatures,
         )
     return _PreparedFile(
         index=file_index,
@@ -482,6 +559,7 @@ def _prepare_file(
         detection_reason=detection.reason,
         parsed_count=len(assigned),
         already_present_count=len(already_present),
+        already_present_signatures=already_present_signatures,
         new_transactions=tuple(new_transactions),
     )
 
@@ -657,6 +735,7 @@ def _planned_file(
         parsed_count=entry.parsed_count,
         already_present_count=entry.already_present_count,
         transactions=tuple(planned),
+        already_present_signatures=entry.already_present_signatures,
     )
 
 
@@ -748,14 +827,27 @@ def apply_import_plan(
 ) -> AutoImportReport:
     """Scrive sul foglio i file pronti del piano e sposta i file su Drive.
 
-    - ``ready``: append con ``skip_existing=True`` (i duplicati vengono ricontrollati
-      sul foglio al momento della scrittura), poi spostamento in ``Importati``.
-      Un errore di scrittura lascia il file nell'inbox (esito ``"error"``); un errore
-      nello spostamento no: le righe sono gia' scritte e al giro successivo il file
-      risultera' ``nothing_new``.
+    - Prima di toccare un file ``ready`` / ``nothing_new`` / ``rejected`` ne rilegge lo
+      stato su Drive (``drive.get_file_state``): se e' stato cestinato, spostato o
+      modificato dopo il piano non fa nulla e l'esito e' ``"error"`` (va rifatto il
+      piano). Lo stesso se la verifica non riesce.
+    - ``ready``: append con ``skip_existing=True`` e ``expected_existing`` = le firme
+      che il piano ha dato per gia' presenti, cosi' il confronto con il foglio avviene
+      una sola volta: scrive ``file - foglio`` movimenti per firma (al massimo quelli
+      pianificati) e scarta quelli scritti nel frattempo da altri. Poi sposta il file
+      in ``Importati``. Un errore di scrittura lascia il file nell'inbox (``"error"``).
+      Se il piano dava per presenti righe che sul foglio non ci sono
+      (``missing_expected_count``) le righe nuove vengono scritte ma il file resta
+      nell'inbox (``"error"``): il prossimo piano lo completera'.
+    - Un file non scritto (errore, file cambiato, righe attese mancanti) mette il suo
+      tab tra quelli "falliti": i file successivi dello stesso tab con movimenti gia'
+      presenti potrebbero contare sui suoi movimenti, quindi non vengono spostati
+      (``"error"``; i ``ready`` scrivono comunque le proprie righe nuove).
     - ``nothing_new`` -> ``Importati``; ``rejected`` -> ``Non_importati``;
       ``error`` -> resta nell'inbox.
-    - ``dry_run``: nessuna scrittura e nessuno spostamento.
+    - Uno spostamento fallito non cambia lo stato (le righe sono scritte) ma imposta
+      ``move_failed``: ``report.has_errors`` diventa vero.
+    - ``dry_run``: nessuna lettura dello stato, nessuna scrittura, nessuno spostamento.
 
     Categorie non presenti nel foglio diventano ``FALLBACK_CATEGORY`` (con avviso).
     """
@@ -774,6 +866,7 @@ def apply_import_plan(
     )
     known_categories = frozenset(category_catalog.categories)
     outcomes: list[FileOutcome] = []
+    failed_tabs: set[str] = set()
     for planned_file in plan.files:
         outcome = _apply_planned_file(
             planned_file,
@@ -784,8 +877,18 @@ def apply_import_plan(
             append_func=append_func,
             dry_run=dry_run,
             folders=folders,
+            failed_tabs=frozenset(failed_tabs),
             output_func=output_func,
         )
+        if (
+            not dry_run
+            and planned_file.status == STATUS_READY
+            and planned_file.tab
+            and outcome.status == OUTCOME_ERROR
+        ):
+            # I movimenti nuovi di questo file erano nello storico in memoria del piano:
+            # i file successivi dello stesso tab possono averli dati per presenti.
+            failed_tabs.add(planned_file.tab)
         output_func(format_outcome_line(outcome))
         outcomes.append(outcome)
     return AutoImportReport(outcomes=tuple(outcomes))
@@ -801,11 +904,15 @@ def _apply_planned_file(
     append_func: Callable[..., AppendResult],
     dry_run: bool,
     folders: tuple[str, str],
+    failed_tabs: frozenset[str] = frozenset(),
     output_func: Callable[[str], None],
 ) -> FileOutcome:
     processed_folder, rejected_folder = folders
     name = display_file_name(planned_file.file)
     status = planned_file.status
+    depends_on_failed_file = (
+        planned_file.tab in failed_tabs and planned_file.already_present_count > 0
+    )
 
     if status == STATUS_ERROR:
         return FileOutcome(
@@ -815,6 +922,9 @@ def _apply_planned_file(
             message=planned_file.error or "errore durante la preparazione del piano",
         )
     if status == STATUS_REJECTED:
+        stale = None if dry_run else _stale_reason(planned_file.file, drive)
+        if stale is not None:
+            return _error_outcome(planned_file, stale)
         return _moved_outcome(
             planned_file,
             OUTCOME_REJECTED,
@@ -824,6 +934,16 @@ def _apply_planned_file(
             message=planned_file.error,
         )
     if status == STATUS_NOTHING_NEW or not planned_file.transactions:
+        if not dry_run:
+            if depends_on_failed_file:
+                return _error_outcome(
+                    planned_file,
+                    FAILED_EARLIER_FILE_MESSAGE,
+                    skipped_existing_count=planned_file.already_present_count,
+                )
+            stale = _stale_reason(planned_file.file, drive)
+            if stale is not None:
+                return _error_outcome(planned_file, stale)
         return _moved_outcome(
             planned_file,
             OUTCOME_NOTHING_NEW,
@@ -854,6 +974,10 @@ def _apply_planned_file(
             ),
         )
 
+    stale = _stale_reason(planned_file.file, drive)
+    if stale is not None:
+        return _error_outcome(planned_file, stale)
+
     try:
         result = append_func(
             runtime_config,
@@ -861,6 +985,7 @@ def _apply_planned_file(
             tab,
             transactions,
             skip_existing=True,
+            expected_existing=Counter(planned_file.already_present_signatures),
         )
     except APPEND_ERRORS as exc:
         LOGGER.warning(
@@ -881,6 +1006,27 @@ def _apply_planned_file(
             f"{result.skipped_existing_count} movimenti risultavano gia' sul foglio al "
             "momento della scrittura"
         )
+    skipped_existing_count = planned_file.already_present_count + result.skipped_existing_count
+    missing_expected = getattr(result, "missing_expected_count", 0)
+    if missing_expected or depends_on_failed_file:
+        if missing_expected:
+            notes.append(
+                f"il piano dava {missing_expected} movimenti come gia' presenti sul foglio, "
+                "ma non ci sono (un file precedente non e' stato scritto o sono state "
+                "cancellate righe dopo il piano): file non spostato, rifai 'plan' per "
+                "completarlo"
+            )
+        else:
+            notes.append(FAILED_EARLIER_FILE_MESSAGE)
+        return FileOutcome(
+            file_name=name,
+            tab=tab,
+            status=OUTCOME_ERROR,
+            appended_count=result.row_count,
+            skipped_existing_count=skipped_existing_count,
+            message="; ".join(notes),
+        )
+
     moved_to, move_error = _try_move(drive.move_to_processed, planned_file.file, processed_folder)
     if move_error:
         notes.append(move_error)
@@ -889,9 +1035,58 @@ def _apply_planned_file(
         tab=tab,
         status=OUTCOME_IMPORTED,
         appended_count=result.row_count,
-        skipped_existing_count=planned_file.already_present_count + result.skipped_existing_count,
+        skipped_existing_count=skipped_existing_count,
         moved_to=moved_to,
         message="; ".join(notes) or None,
+        move_failed=move_error is not None,
+    )
+
+
+def _stale_reason(drive_file: DriveFile, drive: DriveInbox) -> str | None:
+    """Perche' il file su Drive non e' piu' quello del piano (``None`` se lo e').
+
+    Confronta cestino, cartella, data di modifica e checksum (questi ultimi solo se
+    il piano li ha). Se la verifica non riesce il file non va toccato.
+    """
+    try:
+        state: DriveFileState = drive.get_file_state(drive_file)
+    except _DRIVE_ERRORS as exc:
+        LOGGER.warning(
+            "Drive file state check failed, file left untouched",
+            extra={"drive_file_id": drive_file.id, "error": type(exc).__name__},
+        )
+        return (
+            "verifica del file su Drive non riuscita, nessuna modifica fatta: "
+            f"{_describe_error(exc)}"
+        )
+    if state.trashed:
+        change = "il file e' stato spostato nel cestino"
+    elif drive_file.parent_id and drive_file.parent_id not in state.parents:
+        change = "il file e' stato spostato in un'altra cartella"
+    elif drive_file.modified_time and state.modified_time != drive_file.modified_time:
+        change = "il file e' stato modificato"
+    elif drive_file.md5_checksum and state.md5_checksum != drive_file.md5_checksum:
+        change = "il contenuto del file e' cambiato"
+    else:
+        return None
+    return (
+        f"{change} su Drive dopo il piano: nessuna modifica fatta, rifai 'plan' per "
+        "rileggerlo"
+    )
+
+
+def _error_outcome(
+    planned_file: PlannedFile,
+    message: str,
+    *,
+    skipped_existing_count: int = 0,
+) -> FileOutcome:
+    return FileOutcome(
+        file_name=display_file_name(planned_file.file),
+        tab=planned_file.tab,
+        status=OUTCOME_ERROR,
+        skipped_existing_count=skipped_existing_count,
+        message=message,
     )
 
 
@@ -928,6 +1123,7 @@ def _moved_outcome(
 ) -> FileOutcome:
     notes = [message] if message else []
     moved_to: str | None = None
+    move_error: str | None = None
     if dry_run:
         notes.append(f"dry-run: file non spostato in '{folder_name}'")
     else:
@@ -941,6 +1137,7 @@ def _moved_outcome(
         skipped_existing_count=skipped_existing_count,
         moved_to=moved_to,
         message="; ".join(notes) or None,
+        move_failed=move_error is not None,
     )
 
 
@@ -982,7 +1179,10 @@ def format_outcome_line(outcome: FileOutcome) -> str:
             f"{outcome.file_name}{tab}: dry-run, {outcome.skipped_existing_count} gia' "
             f"presenti{extra}"
         )
-    return f"{outcome.file_name}{tab}: ERRORE, il file resta nella cartella Drive{extra}"
+    written = (
+        f"; {outcome.appended_count} righe aggiunte comunque" if outcome.appended_count else ""
+    )
+    return f"{outcome.file_name}{tab}: ERRORE, il file resta nella cartella Drive{written}{extra}"
 
 
 def summarize_report(report: AutoImportReport) -> str:
@@ -994,9 +1194,15 @@ def summarize_report(report: AutoImportReport) -> str:
     ]
     if totals["dry_run"]:
         lines.append(f"Dry-run: {totals['dry_run']} file non scritti e nessun file spostato.")
-    if report.has_errors:
+    if totals["error"]:
         lines.append(
             "I file in errore restano nella cartella Drive e verranno ripresi al prossimo import."
+        )
+    if totals["move_failed"]:
+        lines.append(
+            f"{totals['move_failed']} file non spostati su Drive (vedi i messaggi sopra): "
+            "restano nella cartella di inbox e verranno riletti al prossimo import, senza "
+            "duplicare i movimenti gia' scritti."
         )
     return "\n".join(lines)
 
@@ -1166,6 +1372,11 @@ def summarize_plan(plan: ImportPlan) -> str:
     ]
     for index, planned_file in enumerate(plan.files, start=1):
         lines.append(f"- [{index}] {_file_summary(planned_file)}")
+    if plan.ignored_items:
+        lines.append(
+            f"Ignorati su Drive (non letti, da sistemare a mano): {len(plan.ignored_items)}"
+        )
+        lines.extend(f"- {path}: {reason}" for path, reason in plan.ignored_items)
 
     transactions = [planned for _, planned in iter_planned_transactions(plan)]
     sources = Counter(planned.source for planned in transactions)
@@ -1225,6 +1436,7 @@ def plan_summary_dict(plan: ImportPlan) -> dict[str, Any]:
             }
             for index, planned_file in enumerate(plan.files, start=1)
         ],
+        "ignored_items": _ignored_items_to_list(plan.ignored_items),
         "totals": {
             "files": len(plan.files),
             **{status: statuses[status] for status in PLAN_FILE_STATUSES},
@@ -1255,7 +1467,17 @@ def _shorten(text: str, max_chars: int) -> str:
 
 def _describe_error(exc: BaseException) -> str:
     text = " ".join(str(exc).split())
+    if not text and is_sheet_permission_error(exc):
+        return SHEET_PERMISSION_HINT
     return text or type(exc).__name__
+
+
+def is_sheet_permission_error(exc: BaseException) -> bool:
+    """``PermissionError`` senza messaggio di gspread (HTTP 403 sul Google Sheet)."""
+    if not isinstance(exc, PermissionError) or str(exc).strip():
+        return False
+    cause = exc.__cause__
+    return cause is None or isinstance(cause, gspread.exceptions.APIError)
 
 
 # -------------------------------------------------------------- serializzazione
@@ -1269,7 +1491,12 @@ def plan_to_dict(plan: ImportPlan) -> dict[str, Any]:
         "llm_used": plan.llm_used,
         "categories": list(plan.categories),
         "files": [_planned_file_to_dict(planned_file) for planned_file in plan.files],
+        "ignored_items": _ignored_items_to_list(plan.ignored_items),
     }
+
+
+def _ignored_items_to_list(items: Sequence[tuple[str, str]]) -> list[dict[str, str]]:
+    return [{"path": path, "reason": reason} for path, reason in items]
 
 
 def _planned_file_to_dict(planned_file: PlannedFile) -> dict[str, Any]:
@@ -1282,6 +1509,7 @@ def _planned_file_to_dict(planned_file: PlannedFile) -> dict[str, Any]:
             "parent_id": drive_file.parent_id,
             "folder_hint": drive_file.folder_hint,
             "modified_time": drive_file.modified_time,
+            "md5_checksum": drive_file.md5_checksum,
         },
         "status": planned_file.status,
         "tab": planned_file.tab,
@@ -1289,6 +1517,9 @@ def _planned_file_to_dict(planned_file: PlannedFile) -> dict[str, Any]:
         "detection_reason": planned_file.detection_reason,
         "parsed_count": planned_file.parsed_count,
         "already_present_count": planned_file.already_present_count,
+        "already_present_signatures": [
+            list(signature) for signature in planned_file.already_present_signatures
+        ],
         "error": planned_file.error,
         "transactions": [
             _planned_transaction_to_dict(planned) for planned in planned_file.transactions
@@ -1352,6 +1583,10 @@ def plan_from_dict(raw: object) -> ImportPlan:
             if planned.id in seen_ids:
                 raise AutoImportError(f"Piano non valido: id '{planned.id}' duplicato")
             seen_ids.add(planned.id)
+    ignored_items = tuple(
+        _ignored_item_from_dict(item, f"ignored_items[{index}]")
+        for index, item in enumerate(_as_list(data.get("ignored_items", []), "ignored_items"))
+    )
     return ImportPlan(
         version=PLAN_VERSION,
         created_at=_as_str(_required(data, "created_at", "piano"), "created_at"),
@@ -1359,6 +1594,15 @@ def plan_from_dict(raw: object) -> ImportPlan:
         categories=categories,
         files=files,
         llm_used=_as_bool(data.get("llm_used", False), "llm_used"),
+        ignored_items=ignored_items,
+    )
+
+
+def _ignored_item_from_dict(raw: object, where: str) -> tuple[str, str]:
+    data = _as_mapping(raw, where)
+    return (
+        _as_str(_required(data, "path", where), f"{where}.path"),
+        _as_str(data.get("reason", ""), f"{where}.reason", allow_empty=True),
     )
 
 
@@ -1377,6 +1621,9 @@ def _planned_file_from_dict(raw: object, where: str) -> PlannedFile:
         folder_hint=_as_optional_str(file_data.get("folder_hint"), f"{where}.file.folder_hint"),
         modified_time=_as_optional_str(
             file_data.get("modified_time"), f"{where}.file.modified_time"
+        ),
+        md5_checksum=_as_optional_str(
+            file_data.get("md5_checksum"), f"{where}.file.md5_checksum"
         ),
     )
     status = _as_str(_required(data, "status", where), f"{where}.status")
@@ -1407,7 +1654,28 @@ def _planned_file_from_dict(raw: object, where: str) -> PlannedFile:
         ),
         transactions=transactions,
         error=_as_optional_str(data.get("error"), f"{where}.error"),
+        already_present_signatures=tuple(
+            _signature_from_dict(item, f"{where}.already_present_signatures[{index}]")
+            for index, item in enumerate(
+                _as_list(
+                    data.get("already_present_signatures", []),
+                    f"{where}.already_present_signatures",
+                )
+            )
+        ),
     )
+
+
+def _signature_from_dict(raw: object, where: str) -> DedupeSignature:
+    if (
+        not isinstance(raw, list)
+        or len(raw) != 3
+        or not all(isinstance(part, str) for part in raw)
+    ):
+        raise AutoImportError(
+            f"Piano non valido: {where} deve essere [data valuta, importo, descrizione]"
+        )
+    return (raw[0], raw[1], raw[2])
 
 
 def _planned_transaction_from_dict(raw: object, where: str, tab: str) -> PlannedTransaction:

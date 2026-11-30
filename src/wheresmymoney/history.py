@@ -12,9 +12,11 @@ Nell'import automatico lo storico serve a tre cose:
   (``HistoryIndex.similar_examples``).
 
 Il confronto tra descrizioni passa dalla "chiave esercente"
-(``normalize_merchant_key``): la descrizione bancaria senza numeri di carta,
-date, orari, importi e parole di servizio, cosi' che due pagamenti allo stesso
-negozio in giorni diversi producano la stessa chiave.
+(``normalize_merchant_key``): il tipo di operazione (prelievo, POS, SDD,
+bonifico) seguito dalla descrizione bancaria senza numeri di carta, date, orari,
+importi e parole di servizio, cosi' che due pagamenti allo stesso negozio in
+giorni diversi producano la stessa chiave, ma un prelievo e un pagamento POS
+nella stessa citta' no.
 """
 
 from __future__ import annotations
@@ -59,15 +61,20 @@ EXACT_KEY_SCORE = 2.0
 # Parole di servizio delle descrizioni bancarie, gia' nella forma prodotta dalla
 # tokenizzazione (minuscole, senza accenti). I token di un solo carattere
 # (es. da "c/less", "s.p.a.", "n.") sono scartati a parte. Non vanno aggiunti
-# nomi di esercenti o parole che distinguono una spesa dall'altra.
+# nomi di esercenti o parole che distinguono una spesa dall'altra: per questo
+# "atm" non c'e' (e' anche ATM, i trasporti di Milano). Le parole che indicano
+# il tipo di operazione ci sono: il tipo e' gia' il primo token della chiave.
 MERCHANT_KEY_STOP_WORDS = frozenset(
     """
-    pagamento pagam pag pos carta card contactless less nfc apple google pay
-    pagobancomat bancomat atm prelievo acquisto presso esercente transazione
+    pagamento pagam pag pos carta card contactless less nfc apple google samsung pay
+    pagobancomat bancomat prelievo prelievi prelevamento withdrawal
+    acquisto acq presso esercente transazione
     visa mastercard maestro vpay circuito
     ore del dei data valuta val op operazione aut autorizzazione
-    addebito accredito sdd sepa direct debit diretto diretta mandato
-    bonifico bon sct istantaneo favore ordinante beneficiario disposizione
+    addebito accredito sdd sepa direct debit diretto diretta mandato core b2b
+    creditor scad scadenza imp importo
+    bonifico bonifici bonif bon sct giroconto girofondo istantaneo favore
+    ordinante beneficiario benef disposizione
     nr num rif cro trn id it eur euro cod codice causale descrizione
     srl spa snc sas
     il lo la le gli un una di da in con su per tra fra
@@ -79,9 +86,45 @@ MERCHANT_KEY_STOP_WORDS = frozenset(
     """.split()
 )
 
+# Tipo di operazione, primo token della chiave esercente: un prelievo e un
+# pagamento POS nella stessa citta' non devono mai avere la stessa chiave. Le
+# regole sono provate in ordine sulla descrizione tokenizzata (minuscole, senza
+# accenti, punteggiatura -> spazio); vince la prima che trova un match. Ogni
+# tipo e' anche una parola di servizio, quindi non puo' comparire tra i token
+# dell'esercente.
+TRANSACTION_TYPE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "prelievo",
+        re.compile(
+            r"\b(?:prelievo|prelievi|prelevamento|withdrawal)\b"
+            r"|\bprel (?:atm|bancomat|carta|contanti)\b"
+        ),
+    ),
+    ("sdd", re.compile(r"\bsdd\b|\baddebito diretto\b|\bdirect debit\b")),
+    ("bonifico", re.compile(r"\b(?:bonifico|bonifici|bonif|sct|giroconto|girofondo)\b")),
+    (
+        "pos",
+        re.compile(
+            r"\b(?:pos|pagobancomat|contactless|nfc)\b|\bc less\b"
+            r"|\b(?:apple|google|samsung) pay\b"
+            r"|\b(?:pagamento|pagam|pag|acquisto|acq)(?: \w+){0,3} (?:carta|bancomat)\b"
+        ),
+    ),
+    # "bancomat" senza un pagamento (gestito sopra) indica un prelievo. "atm" da
+    # solo no: e' anche un esercente (ATM, trasporti di Milano).
+    ("prelievo", re.compile(r"\bbancomat\b")),
+)
+TRANSACTION_TYPES = frozenset(transaction_type for transaction_type, _ in TRANSACTION_TYPE_RULES)
+# Un token dell'esercente puo' contenere al massimo queste cifre, e almeno una
+# lettera (es. "q8", "a2a", "7eleven"): numeri, carte, riferimenti e IBAN no.
+MERCHANT_TOKEN_MAX_DIGITS = 2
+
 _HISTORY_COLUMNS = ("Data Valuta", "Importo", "Cat", "Descrizione")
 _NON_ALPHANUMERIC = re.compile(r"[\W_]+")
 _MASKED_DIGITS = re.compile(r"x{3,}")
+# "h&m" -> "hm", "c & a" -> "ca": la "&" tra lettere fa parte del nome.
+_LETTER_AMPERSAND = re.compile(r"(?<=[^\W\d_])&(?=[^\W\d_])")
+_SPACED_LETTER_AMPERSAND = re.compile(r"\b([^\W\d_]) & ([^\W\d_])\b")
 _AGREEMENT_TOLERANCE = 1e-9
 
 
@@ -196,16 +239,20 @@ def load_sheet_history(
 
 
 def normalize_merchant_key(description: str) -> str:
-    """Riduce una descrizione bancaria ai token che identificano l'esercente.
+    """Riduce una descrizione bancaria al tipo di operazione e all'esercente.
 
-    Minuscole e senza accenti; la punteggiatura separa i token; sono scartati i
-    token con cifre (carte, date, orari, importi, riferimenti), le carte
-    mascherate ("xxxx"), i token di un carattere e le parole di servizio in
-    ``MERCHANT_KEY_STOP_WORDS``. Restano al massimo i primi
-    ``MERCHANT_KEY_MAX_TOKENS`` token. ``""`` significa "nessuna chiave".
+    Minuscole e senza accenti; la ``&`` tra lettere e' tolta ("h&m" -> "hm"), il
+    resto della punteggiatura separa i token. Il primo token e' il tipo di
+    operazione, se riconosciuto (``TRANSACTION_TYPE_RULES``: "prelievo", "pos",
+    "sdd", "bonifico"). Seguono i token dell'esercente: sono scartati i numeri e
+    i token con piu' di ``MERCHANT_TOKEN_MAX_DIGITS`` cifre (carte, date, orari,
+    importi, riferimenti), le carte mascherate ("xxxx"), i token di un carattere
+    e le parole di servizio in ``MERCHANT_KEY_STOP_WORDS``; restano al massimo i
+    primi ``MERCHANT_KEY_MAX_TOKENS``. ``""`` significa "nessuna chiave"; una
+    chiave con il solo tipo (es. ``"prelievo"``) non identifica un esercente.
 
     Esempio: ``"PAGAMENTO POS 12,50 EUR DEL 03/11/2026 ORE 12:31 CARTA
-    ****1234 ESSELUNGA BERGAMO"`` -> ``"esselunga bergamo"``.
+    ****1234 ESSELUNGA BERGAMO"`` -> ``"pos esselunga bergamo"``.
     """
     if not description:
         return ""
@@ -213,20 +260,50 @@ def normalize_merchant_key(description: str) -> str:
     without_accents = "".join(
         character for character in decomposed if not unicodedata.combining(character)
     )
+    joined = _LETTER_AMPERSAND.sub(
+        "", _SPACED_LETTER_AMPERSAND.sub(r"\1\2", without_accents)
+    )
+    raw_tokens = _NON_ALPHANUMERIC.sub(" ", joined).split()
 
     tokens: list[str] = []
-    for token in _NON_ALPHANUMERIC.sub(" ", without_accents).split():
-        if (
-            len(token) < 2
-            or token in MERCHANT_KEY_STOP_WORDS
-            or any(character.isdigit() for character in token)
-            or _MASKED_DIGITS.fullmatch(token)
-        ):
+    transaction_type = _transaction_type(" ".join(raw_tokens))
+    if transaction_type:
+        tokens.append(transaction_type)
+    merchant_count = 0
+    for token in raw_tokens:
+        if not _is_merchant_token(token):
             continue
         tokens.append(token)
-        if len(tokens) == MERCHANT_KEY_MAX_TOKENS:
+        merchant_count += 1
+        if merchant_count == MERCHANT_KEY_MAX_TOKENS:
             break
     return " ".join(tokens)
+
+
+def merchant_tokens(merchant_key: str) -> tuple[str, ...]:
+    """Token dell'esercente di una chiave, senza il tipo di operazione iniziale."""
+    tokens = merchant_key.split()
+    if tokens and tokens[0] in TRANSACTION_TYPES:
+        return tuple(tokens[1:])
+    return tuple(tokens)
+
+
+def _transaction_type(tokenized_description: str) -> str:
+    for transaction_type, pattern in TRANSACTION_TYPE_RULES:
+        if pattern.search(tokenized_description):
+            return transaction_type
+    return ""
+
+
+def _is_merchant_token(token: str) -> bool:
+    if (
+        len(token) < 2
+        or token in MERCHANT_KEY_STOP_WORDS
+        or _MASKED_DIGITS.fullmatch(token)
+    ):
+        return False
+    digits = sum(character.isdigit() for character in token)
+    return digits < len(token) and digits <= MERCHANT_TOKEN_MAX_DIGITS
 
 
 class HistoryIndex:
@@ -235,9 +312,10 @@ class HistoryIndex:
     Sono indicizzate solo le righe con una chiave esercente non vuota e una
     categoria: le righe senza categoria sono sempre ignorate, cosi' come quelle
     in ``ignored_categories`` (di default "Da Verificare"), confrontate senza
-    distinguere maiuscole. Le chiavi distinte sono indicizzate per token, cosi'
-    la ricerca di esempi simili confronta solo le chiavi che condividono almeno
-    un token con il movimento, invece di scorrere tutto lo storico.
+    distinguere maiuscole. Le chiavi distinte sono indicizzate per token
+    dell'esercente (senza il tipo di operazione), cosi' la ricerca di esempi
+    simili confronta solo le chiavi che condividono almeno un token con il
+    movimento, invece di scorrere tutto lo storico.
     """
 
     def __init__(
@@ -285,10 +363,13 @@ class HistoryIndex:
         movimento (``scope="tab"``), poi su tutti i tab (``scope="all"``):
         servono almeno ``auto_assign_min_occurrences`` righe e la categoria
         prevalente deve coprirne almeno ``auto_assign_min_agreement``. Con un
-        pareggio in testa non c'e' una categoria prevalente.
+        pareggio in testa non c'e' una categoria prevalente. Una chiave senza
+        token dell'esercente (es. solo ``"prelievo"`` o ``"pos"``) non decide mai.
         """
         key = normalize_merchant_key(transaction.original_description)
-        key_id = self._key_ids.get(key) if key else None
+        if not merchant_tokens(key):
+            return None
+        key_id = self._key_ids.get(key)
         if key_id is None:
             return None
 
@@ -311,8 +392,9 @@ class HistoryIndex:
     ) -> tuple[SimilarTransactionExample, ...]:
         """Esempi categorizzati piu' simili al movimento, dal piu' pertinente.
 
-        Punteggio: somiglianza di Jaccard tra i token delle chiavi esercente
-        (``EXACT_KEY_SCORE`` se la chiave e' identica), +``SAME_TAB_BONUS`` se
+        Punteggio: somiglianza di Jaccard tra i token dell'esercente delle
+        chiavi, tipo di operazione escluso (``EXACT_KEY_SCORE`` se la chiave,
+        tipo compreso, e' identica), +``SAME_TAB_BONUS`` se
         la riga e' dello stesso tab, +``SAME_SIGN_BONUS`` se l'importo ha lo
         stesso segno. Le chiavi con Jaccard sotto ``MIN_SIMILARITY`` sono
         scartate. Per ogni coppia (chiave, categoria) resta una sola riga: quella
@@ -374,7 +456,7 @@ class HistoryIndex:
             return key_id
         key_id = len(self._key_sizes)
         self._key_ids[key] = key_id
-        tokens = frozenset(key.split())
+        tokens = frozenset(merchant_tokens(key))
         self._key_sizes.append(len(tokens))
         for token in tokens:
             self._postings.setdefault(token, []).append(key_id)
@@ -383,12 +465,20 @@ class HistoryIndex:
         return key_id
 
     def _similar_keys(self, key: str) -> tuple[tuple[int, float], ...]:
-        """Chiavi indicizzate con Jaccard >= ``MIN_SIMILARITY`` (memoizzate)."""
+        """Chiavi indicizzate con Jaccard >= ``MIN_SIMILARITY`` sui token
+        dell'esercente (memoizzate). Una chiave senza token dell'esercente trova
+        solo se stessa."""
         cached = self._similar_keys_cache.get(key)
         if cached is not None:
             return cached
 
-        tokens = frozenset(key.split())
+        tokens = frozenset(merchant_tokens(key))
+        if not tokens:
+            exact_key_id = self._key_ids.get(key)
+            result = ((exact_key_id, 1.0),) if exact_key_id is not None else ()
+            self._similar_keys_cache[key] = result
+            return result
+
         shared_counts: Counter[int] = Counter()
         for token in tokens:
             shared_counts.update(self._postings.get(token, ()))
