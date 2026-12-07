@@ -67,5 +67,5 @@ dry-cai file="real-data/Lista Movimenti_CAI_20260805155317.xlsx":
     @just --justfile {{justfile()}} dry-import "{{file}}" Comune_ca
 
 # Convenience - conto Comune CAI (scrittura reale)
-cai file="real-data/Lista Movimenti_CAI_20260805155317.xlsx":
+cai file="real-data/Lista Movimenti_CAI.xlsx":
     @just --justfile {{justfile()}} import "{{file}}" Comune_ca
