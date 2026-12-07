@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -104,6 +105,74 @@ def test_parse_signed_amount_xlsx_statement(tmp_path: Path) -> None:
     assert parsed.transactions[1].amount == Decimal("3689.00")
 
 
+def test_detect_lista_movimenti_xlsx_parser(tmp_path: Path) -> None:
+    workbook_path = _build_lista_movimenti_xlsx(tmp_path)
+
+    assert detect_parser(workbook_path) == "lista_movimenti_xlsx"
+
+
+def test_parse_lista_movimenti_xlsx_statement(tmp_path: Path) -> None:
+    workbook_path = _build_lista_movimenti_xlsx(tmp_path)
+
+    parsed = parse_statement(workbook_path, source_bank="Lisa")
+
+    assert parsed.parser_name == "lista_movimenti_xlsx"
+    assert parsed.transactions[0].source_bank == "Lisa"
+    assert parsed.transactions[0].amount == Decimal("-17.69")
+    assert parsed.transactions[0].currency == "EUR"
+    assert parsed.transactions[0].value_date == date(2026, 12, 1)
+    assert parsed.transactions[0].original_description == (
+        "PAGAMENTO POS MGP*Vinted  Vilnius"
+    )
+    assert parsed.transactions[1].amount == Decimal("250.00")
+    assert len(parsed.transactions) == 2
+
+
+def test_detect_xlsx_content_with_xls_extension(tmp_path: Path) -> None:
+    workbook_path = _build_lista_movimenti_xlsx(tmp_path)
+    renamed = workbook_path.rename(workbook_path.with_suffix(".xls"))
+
+    assert detect_parser(renamed) == "lista_movimenti_xlsx"
+
+
+def test_detect_lista_movimenti_xls_parser(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workbook_path = tmp_path / "ListaMovimenti.xls"
+    workbook_path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    monkeypatch.setattr(
+        "wheresmymoney.parsers.xlrd.open_workbook",
+        lambda _path: _fake_xls_workbook(),
+    )
+
+    assert detect_parser(workbook_path) == "lista_movimenti_xls"
+
+
+def test_parse_lista_movimenti_xls_statement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workbook_path = tmp_path / "ListaMovimenti.xls"
+    workbook_path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    monkeypatch.setattr(
+        "wheresmymoney.parsers.xlrd.open_workbook",
+        lambda _path: _fake_xls_workbook(),
+    )
+
+    parsed = parse_statement(workbook_path, source_bank="Lisa")
+
+    assert parsed.parser_name == "lista_movimenti_xls"
+    assert parsed.transactions[0].source_bank == "Lisa"
+    assert parsed.transactions[0].amount == Decimal("-17.69")
+    assert parsed.transactions[0].currency == "EUR"
+    assert parsed.transactions[0].value_date == date(2026, 12, 1)
+    assert parsed.transactions[0].transaction_date == date(2026, 12, 3)
+    assert parsed.transactions[0].original_description == (
+        "PAGAMENTO POS MGP*Vinted  Vilnius"
+    )
+    assert parsed.transactions[1].amount == Decimal("250.00")
+    assert len(parsed.transactions) == 2
+
+
 def test_parse_structured_xlsx_with_truncated_dimension_ref(tmp_path: Path) -> None:
     workbook_path = _build_structured_xlsx_with_truncated_dimension(tmp_path)
 
@@ -167,6 +236,41 @@ def _build_signed_amount_xlsx(tmp_path: Path) -> Path:
     return workbook_path
 
 
+def _build_lista_movimenti_xlsx(tmp_path: Path) -> Path:
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "ListaMovimenti"
+    worksheet.append([None, None, None, None])
+    worksheet.append([None, None, None, None])
+    worksheet.append(
+        [
+            "Data Contabile",
+            "Data Valuta",
+            "Importo (euro)",
+            "Descrizione operazioni",
+        ]
+    )
+    worksheet.append(
+        [
+            datetime(2026, 12, 3),
+            datetime(2026, 12, 1),
+            -17.69,
+            "PAGAMENTO POS MGP*Vinted  Vilnius",
+        ]
+    )
+    worksheet.append(
+        [
+            datetime(2026, 12, 2),
+            datetime(2026, 12, 1),
+            250.0,
+            "BONIFICO IN ENTRATA",
+        ]
+    )
+    workbook_path = tmp_path / "ListaMovimentiLisa.xlsx"
+    workbook.save(workbook_path)
+    return workbook_path
+
+
 def _build_structured_xlsx_with_truncated_dimension(tmp_path: Path) -> Path:
     workbook = Workbook()
     worksheet = workbook.active
@@ -224,3 +328,50 @@ STRUCTURED_HEADER = (
     "Importo",
     "Div.",
 )
+
+class _FakeXlsSheet:
+    def __init__(self, rows: list[list[object]]) -> None:
+        self._rows = rows
+        self.nrows = len(rows)
+        self.ncols = max((len(row) for row in rows), default=0)
+
+    def cell_value(self, row_index: int, column_index: int) -> object:
+        return self._rows[row_index][column_index]
+
+    def cell_type(self, row_index: int, column_index: int) -> int:
+        value = self._rows[row_index][column_index]
+        if isinstance(value, datetime):
+            return 3  # xlrd.XL_CELL_DATE
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return 2  # xlrd.XL_CELL_NUMBER
+        return 1  # xlrd.XL_CELL_TEXT
+
+
+class _FakeXlsWorkbook:
+    datemode = 0
+
+    def __init__(self, rows: list[list[object]]) -> None:
+        self._sheet = _FakeXlsSheet(rows)
+
+    def sheet_names(self) -> list[str]:
+        return ["ListaMovimenti"]
+
+    def sheet_by_index(self, index: int) -> _FakeXlsSheet:
+        return self._sheet
+
+
+def _fake_xls_workbook() -> _FakeXlsWorkbook:
+    return _FakeXlsWorkbook(
+        [
+            ["", "", "", ""],
+            ["", "", "", ""],
+            [
+                "Data Contabile",
+                "Data Valuta",
+                "Importo (euro)",
+                "Descrizione operazioni",
+            ],
+            [46359.0, 46357.0, -17.69, "PAGAMENTO POS MGP*Vinted  Vilnius"],
+            [46358.0, 46356.0, 250.0, "BONIFICO IN ENTRATA"],
+        ]
+    )

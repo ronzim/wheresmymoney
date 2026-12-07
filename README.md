@@ -211,6 +211,7 @@ Se il terminale non supporta la UI interattiva oppure la libreria non e' disponi
 
 - `.xlsx` con header strutturato `Data Op.`, `Data Val.`, `Descrizione`, `Importo`, `Div.`
 - `.xlsx` con colonne separate `Addebiti (euro)` e `Accrediti (euro)`
+- `.xlsx`/`.xls` con header `Data Contabile`, `Data Valuta`, `Importo (euro)`, `Descrizione operazioni` (importo con segno, divise `EUR`, date anche come seriali Excel)
 - `.xls` che contiene una tabella HTML con `Data Contabile`, `Data Valuta`, `Importo`, `Divisa`, `Causale / Descrizione`
 
 ## Ambiente Di Sviluppo

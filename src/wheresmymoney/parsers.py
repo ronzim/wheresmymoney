@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from io import BytesIO
 from pathlib import Path
 
+import xlrd
 from openpyxl import load_workbook
 
 from wheresmymoney.models import Transaction
@@ -30,6 +32,13 @@ SPLIT_AMOUNT_XLSX_HEADERS = (
     "Descrizione operazioni",
 )
 
+LISTA_MOVIMENTI_XLSX_HEADERS = (
+    "Data Contabile",
+    "Data Valuta",
+    "Importo (euro)",
+    "Descrizione operazioni",
+)
+
 HTML_XLS_HEADERS = (
     "Data Contabile",
     "Data Valuta",
@@ -40,6 +49,10 @@ HTML_XLS_HEADERS = (
 )
 
 SIGNED_AMOUNT_XLSX_HEADER_PREFIX = HTML_XLS_HEADERS[:5]
+
+# Seriali Excel plausibili per una data bancaria (1970 circa - 2100 circa).
+_EXCEL_SERIAL_MIN = 20000
+_EXCEL_SERIAL_MAX = 80000
 
 
 @dataclass(frozen=True)
@@ -60,6 +73,10 @@ def parse_statement(
         transactions = tuple(parse_structured_xlsx(path, source_bank))
     elif parser_name == "split_amount_xlsx":
         transactions = tuple(parse_split_amount_xlsx(path, source_bank))
+    elif parser_name == "lista_movimenti_xlsx":
+        transactions = tuple(parse_lista_movimenti_xlsx(path, source_bank))
+    elif parser_name == "lista_movimenti_xls":
+        transactions = tuple(parse_lista_movimenti_xls(path, source_bank))
     elif parser_name == "signed_amount_xlsx":
         transactions = tuple(parse_signed_amount_xlsx(path, source_bank))
     elif parser_name == "html_xls":
@@ -82,20 +99,30 @@ def detect_parser(file_path: str | Path) -> str:
     suffix = path.suffix.lower()
 
     if suffix == ".xlsx":
-        if _has_structured_xlsx_header(path):
-            return "structured_xlsx"
-        if _has_split_amount_xlsx_header(path):
-            return "split_amount_xlsx"
-        if _has_signed_amount_xlsx_header(path):
-            return "signed_amount_xlsx"
-        raise ParserError(f"Unsupported XLSX layout: {path.name}")
+        return _detect_xlsx_parser(path)
 
     if suffix == ".xls":
+        if _is_zip_workbook(path):
+            return _detect_xlsx_parser(path)
         if _looks_like_html_statement(path):
             return "html_xls"
+        if _has_lista_movimenti_xls_header(path):
+            return "lista_movimenti_xls"
         raise ParserError(f"Unsupported XLS layout: {path.name}")
 
     raise ParserError(f"Unsupported file extension: {path.suffix}")
+
+
+def _detect_xlsx_parser(path: Path) -> str:
+    if _has_structured_xlsx_header(path):
+        return "structured_xlsx"
+    if _has_split_amount_xlsx_header(path):
+        return "split_amount_xlsx"
+    if _has_lista_movimenti_xlsx_header(path):
+        return "lista_movimenti_xlsx"
+    if _has_signed_amount_xlsx_header(path):
+        return "signed_amount_xlsx"
+    raise ParserError(f"Unsupported XLSX layout: {path.name}")
 
 
 def parse_structured_xlsx(
@@ -103,7 +130,7 @@ def parse_structured_xlsx(
     source_bank: str,
 ) -> list[Transaction]:
     path = Path(file_path)
-    workbook = load_workbook(path, read_only=True, data_only=True)
+    workbook = _open_workbook(path, read_only=True)
     worksheet = workbook[workbook.sheetnames[0]]
     worksheet.reset_dimensions()
     rows = worksheet.iter_rows(values_only=True)
@@ -163,7 +190,7 @@ def parse_split_amount_xlsx(
     source_bank: str,
 ) -> list[Transaction]:
     path = Path(file_path)
-    workbook = load_workbook(path, read_only=False, data_only=True)
+    workbook = _open_workbook(path, read_only=False)
     worksheet = workbook[workbook.sheetnames[0]]
 
     header_row_index = None
@@ -216,12 +243,106 @@ def parse_split_amount_xlsx(
     return transactions
 
 
+def parse_lista_movimenti_xlsx(
+    file_path: str | Path,
+    source_bank: str,
+) -> list[Transaction]:
+    path = Path(file_path)
+    workbook = _open_workbook(path, read_only=True)
+    worksheet = workbook[workbook.sheetnames[0]]
+    rows = worksheet.iter_rows(values_only=True)
+
+    header_row_index = None
+    for row_index, row in enumerate(rows, start=1):
+        if _row_matches_lista_movimenti_xlsx_header(row):
+            header_row_index = row_index
+            break
+
+    if header_row_index is None:
+        raise ParserError(
+            f"Lista movimenti XLSX header not found in {path.name}"
+        )
+
+    transactions: list[Transaction] = []
+    for row in rows:
+        data_contabile, data_valuta, importo, descrizione = _row_prefix(
+            row, width=4
+        )
+        if any(
+            value in (None, "")
+            for value in (data_contabile, data_valuta, importo, descrizione)
+        ):
+            continue
+
+        transactions.append(
+            Transaction(
+                source_bank=source_bank,
+                transaction_date=data_contabile,
+                value_date=data_valuta,
+                amount=importo,
+                currency="EUR",
+                original_description=str(descrizione),
+            )
+        )
+
+    return transactions
+
+
+def parse_lista_movimenti_xls(
+    file_path: str | Path,
+    source_bank: str,
+) -> list[Transaction]:
+    path = Path(file_path)
+    workbook = xlrd.open_workbook(str(path))
+    worksheet = workbook.sheet_by_index(0)
+
+    header_row_index = None
+    for row_index in range(worksheet.nrows):
+        if _xls_row_matches_lista_movimenti_header(worksheet, row_index):
+            header_row_index = row_index
+            break
+
+    if header_row_index is None:
+        raise ParserError(
+            f"Lista movimenti XLS header not found in {path.name}"
+        )
+
+    transactions: list[Transaction] = []
+    for row_index in range(header_row_index + 1, worksheet.nrows):
+        cells = _xls_row(worksheet, row_index)
+        if all(value in (None, "") for value in cells):
+            continue
+        data_contabile, data_valuta, importo, descrizione = cells
+        if any(
+            value in (None, "")
+            for value in (data_contabile, data_valuta, importo, descrizione)
+        ):
+            continue
+
+        transactions.append(
+            Transaction(
+                source_bank=source_bank,
+                transaction_date=_xls_cell_date(
+                    worksheet, row_index, 0, workbook.datemode
+                ),
+                value_date=_xls_cell_date(
+                    worksheet, row_index, 1, workbook.datemode
+                ),
+                amount=importo,
+                currency="EUR",
+                original_description=str(descrizione),
+            )
+        )
+
+    return transactions
+
+
 def parse_signed_amount_xlsx(
     file_path: str | Path,
     source_bank: str,
 ) -> list[Transaction]:
     path = Path(file_path)
-    workbook = load_workbook(path, read_only=True, data_only=True)
+    workbook = _open_workbook(path, read_only=True)
     worksheet = workbook[workbook.sheetnames[0]]
     rows = worksheet.iter_rows(values_only=True)
 
@@ -305,7 +426,7 @@ def parse_html_xls(
 
 
 def _has_structured_xlsx_header(path: Path) -> bool:
-    workbook = load_workbook(path, read_only=True, data_only=True)
+    workbook = _open_workbook(path, read_only=True)
     worksheet = workbook[workbook.sheetnames[0]]
     worksheet.reset_dimensions()
     for row in worksheet.iter_rows(values_only=True):
@@ -315,7 +436,7 @@ def _has_structured_xlsx_header(path: Path) -> bool:
 
 
 def _has_split_amount_xlsx_header(path: Path) -> bool:
-    workbook = load_workbook(path, read_only=False, data_only=True)
+    workbook = _open_workbook(path, read_only=False)
     worksheet = workbook[workbook.sheetnames[0]]
     for row_index in range(1, worksheet.max_row + 1):
         row = tuple(
@@ -328,12 +449,88 @@ def _has_split_amount_xlsx_header(path: Path) -> bool:
 
 
 def _has_signed_amount_xlsx_header(path: Path) -> bool:
-    workbook = load_workbook(path, read_only=True, data_only=True)
+    workbook = _open_workbook(path, read_only=True)
     worksheet = workbook[workbook.sheetnames[0]]
     for row in worksheet.iter_rows(values_only=True):
         if _row_matches_signed_amount_xlsx_header(row):
             return True
     return False
+
+
+def _has_lista_movimenti_xlsx_header(path: Path) -> bool:
+    workbook = _open_workbook(path, read_only=True)
+    worksheet = workbook[workbook.sheetnames[0]]
+    for row in worksheet.iter_rows(values_only=True):
+        if _row_matches_lista_movimenti_xlsx_header(row):
+            return True
+    return False
+
+
+def _is_zip_workbook(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(4) == b"PK\x03\x04"
+    except OSError:
+        return False
+
+
+def _open_workbook(path: Path, *, read_only: bool):
+    """Apre un foglio xlsx; un file con estensione .xls ma contenuto xlsx viene
+    letto da memoria (openpyxl rifiuterebbe l'estensione)."""
+    if path.suffix.lower() == ".xlsx":
+        return load_workbook(path, read_only=read_only, data_only=True)
+    return load_workbook(
+        BytesIO(path.read_bytes()), read_only=read_only, data_only=True
+    )
+
+
+def _has_lista_movimenti_xls_header(path: Path) -> bool:
+    try:
+        workbook = xlrd.open_workbook(str(path))
+    except Exception:
+        return False
+    worksheet = workbook.sheet_by_index(0)
+    for row_index in range(worksheet.nrows):
+        if _xls_row_matches_lista_movimenti_header(worksheet, row_index):
+            return True
+    return False
+
+
+def _xls_row(worksheet, row_index: int, width: int = 4) -> tuple:
+    return tuple(
+        worksheet.cell_value(row_index, column_index)
+        if column_index < worksheet.ncols
+        else None
+        for column_index in range(width)
+    )
+
+
+def _xls_row_matches_lista_movimenti_header(
+    worksheet, row_index: int
+) -> bool:
+    cells = _xls_row(worksheet, row_index)
+    normalized = tuple(
+        cell.strip() if isinstance(cell, str) else cell for cell in cells
+    )
+    return normalized == LISTA_MOVIMENTI_XLSX_HEADERS
+
+
+def _xls_cell_date(
+    worksheet,
+    row_index: int,
+    column_index: int,
+    datemode: int,
+):
+    if column_index >= worksheet.ncols:
+        return None
+    cell_type = worksheet.cell_type(row_index, column_index)
+    value = worksheet.cell_value(row_index, column_index)
+    if cell_type == xlrd.XL_CELL_DATE:
+        return xlrd.xldate_as_datetime(value, datemode)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if _EXCEL_SERIAL_MIN <= value <= _EXCEL_SERIAL_MAX:
+            return xlrd.xldate_as_datetime(value, datemode)
+    return value
 
 
 def _looks_like_html_statement(path: Path) -> bool:
@@ -351,6 +548,18 @@ def _row_matches_signed_amount_xlsx_header(
     if row is None:
         return False
     return tuple(row[:5]) == SIGNED_AMOUNT_XLSX_HEADER_PREFIX
+
+
+def _row_matches_lista_movimenti_xlsx_header(
+    row: tuple[object, ...] | list[object] | None,
+) -> bool:
+    if row is None:
+        return False
+    cells = _row_prefix(row, width=4)
+    normalized = tuple(
+        cell.strip() if isinstance(cell, str) else cell for cell in cells
+    )
+    return normalized == LISTA_MOVIMENTI_XLSX_HEADERS
 
 
 def _row_prefix(
