@@ -87,6 +87,34 @@
         {
             "contains": "ARCAPLANET",
             "category": "Linus"
+        },
+        {
+            "contains": "ILIAD ITALIA",
+            "category": "Bollette"
+        },
+        {
+            "contains": "AUDIBLE.IT",
+            "category": "Abbonamenti"
+        },
+        {
+            "contains": "TRENITALIA",
+            "category": "Trasporti"
+        },
+        {
+            "contains": "FNM*TRENORD",
+            "category": "Trasporti"
+        },
+        {
+            "contains": "FS PARK",
+            "category": "Trasporti"
+        },
+        {
+            "contains": "ZOOPLUS",
+            "category": "Linus"
+        },
+        {
+            "contains": "FARMACIA",
+            "category": "Sanità"
         }
     ]
 }
